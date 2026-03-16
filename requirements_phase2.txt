@@ -1,0 +1,22 @@
+# Phase 2 — offline dependencies
+# Install with: pip install -r requirements_phase2.txt
+#
+# Ollama must be installed separately:
+#   Windows/Mac: https://ollama.com/download
+#   Linux:       curl -fsSL https://ollama.com/install.sh | sh
+#
+# Then pull your model before running:
+#   ollama pull qwen2.5:3b    (recommended: fast, ~2 GB RAM)
+#   ollama pull qwen3:4b      (better quality, ~3.5 GB RAM)
+
+# LlamaIndex core
+llama-index-core>=0.10.0
+
+# Ollama LLM integration
+llama-index-llms-ollama>=0.3.0
+
+# Ollama embeddings (uses Ollama directly — no Python model loading)
+llama-index-embeddings-ollama>=0.3.0
+
+# Pydantic (used by models.py)
+pydantic>=2.0.0

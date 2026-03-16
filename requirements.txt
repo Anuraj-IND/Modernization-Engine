@@ -1,0 +1,4 @@
+pydantic>=2.0
+tree-sitter
+tree-sitter-java
+networkx>=3.0
