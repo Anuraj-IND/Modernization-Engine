@@ -97,7 +97,7 @@ The engine ships with a full-stack web UI served by the FastAPI backend at `/`. 
 - **Transform tab** — zip upload or GitHub URL clone, Phase 1 extraction, mode selector, real-time log terminal via SSE
 - **Explore tab** — side-by-side Java and translated output with syntax highlighting
 - **Chat tab** — ask questions about the codebase; backed by Ollama when running, falls back to graph-based IR search when offline
-- **Download tab** — download the entire transformed codebase as a zip
+- **Download tab** — download the entire transformed codebase as a zip(upcoming feature)
 
 ---
 
