@@ -43,6 +43,14 @@ class KnowledgeBase:
                 parts.append(f"// === {fid} ===\n{stub}")
         return "\n\n".join(parts)
 
+    def get_dict(self, file_ids: list[str]) -> dict[str, str]:
+        res = {}
+        for fid in file_ids:
+            stub = self._data.get(fid)
+            if stub:
+                res[fid] = stub
+        return res
+
     def has(self, file_id: str) -> bool:
         return file_id in self._data
 

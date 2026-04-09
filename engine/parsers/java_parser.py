@@ -30,6 +30,7 @@ Output schema (matches builder.py expectations exactly):
 
 from pathlib import Path
 from typing import List, Dict, Any, Optional
+import re
 
 from tree_sitter import Parser, Language
 import tree_sitter_java
@@ -99,12 +100,59 @@ class JavaParser:
             "package":   None,
             "imports":   [],
             "classes":   [],
+            "is_smelly": False,
         }
 
         self._walk_tree(root, source_bytes, result)
-        # ADDED THIS LINE: Catch the implicit dependencies
+
+        # ── Regex Fallback: If Tree-sitter failed to find anything substantial ──
+        if not result["classes"] or not result["package"]:
+            self._regex_fallback_scan(source_bytes, result)
+
+        # Catch the implicit dependencies
         self._collect_implicit_dependencies(root, source_bytes, result["imports"])
         return result
+
+    def _regex_fallback_scan(self, src: bytes, result: dict):
+        """
+        Dirty regex scan for package and class/interface/enum/record names
+        when the AST is broken by syntax errors.
+        """
+        text = src.decode("utf-8", errors="ignore")
+        
+        # Package
+        if not result["package"]:
+            pk_match = re.search(r"package\s+([\w\.]+);", text)
+            if pk_match:
+                result["package"] = pk_match.group(1)
+
+        # Classes
+        if not result["classes"]:
+            # Pattern for: [modifiers] class/interface/enum/record Name ...
+            # Using a simplified word-based capture
+            cls_matches = re.finditer(r"\b(?:class|interface|enum|record)\s+([A-Za-z_]\w*)", text)
+            found = False
+            for m in cls_matches:
+                name = m.group(1)
+                # Avoid duplicates and common noise
+                if name and not any(c["class_name"] == name for c in result["classes"]):
+                    result["classes"].append({
+                        "class_name": name,
+                        "fields":  [],
+                        "methods": [],
+                    })
+                    found = True
+            
+            if found:
+                result["is_smelly"] = True
+        
+        # Imports (bonus)
+        if not result["imports"]:
+            imp_matches = re.finditer(r"import\s+([\w\.\*]+);", text)
+            for m in imp_matches:
+                imp = m.group(1)
+                if imp not in result["imports"]:
+                    result["imports"].append(imp)
 
     # --------------------------------------------------
     # Tree Traversal (top-level only)

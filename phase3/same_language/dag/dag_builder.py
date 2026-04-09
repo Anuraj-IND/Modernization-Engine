@@ -54,6 +54,8 @@ def load_dag(phase1_output_dir: str | Path) -> nx.DiGraph:
             fpath,
             module_id = mod.get("module_id", ""),
             name      = mod.get("name", ""),
+            is_smelly = mod.get("is_smelly", False),
+            imports   = mod.get("imports", []),
         )
 
     # Build edges from dependency_graph.json["dependencies"]

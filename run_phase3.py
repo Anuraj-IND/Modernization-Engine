@@ -28,8 +28,8 @@ def main():
     parser.add_argument("--target", choices=["python"], default=None,
         help="Target language for cross-language translation")
 
-    parser.add_argument("--model", default="qwen3:4b",
-        help="Ollama model name for LLM cases (default: qwen3:4b)")
+    parser.add_argument("--model", default="gemma-4-31b-it",
+        help="Model name for LLM cases (default: gemma-4-31b-it)")
 
     parser.add_argument("--retry-failed", action="store_true",
         help="Reset needs_revision and blocked files to pending and retry them.")
@@ -89,7 +89,7 @@ def _run_case2a(args, target_java: int):
         output_root=Path(args.output),
         phase1_output=Path(args.phase1),
         target_version=target_java,
-        ollama_model=args.model,
+        gemma_model=args.model,
         retry_failed=args.retry_failed,
     )
 
@@ -102,7 +102,7 @@ def _run_case2b(args):
         source_root=Path(args.repo),
         output_root=Path(args.output),
         phase1_output=Path(args.phase1),
-        ollama_model=args.model,
+        gemma_model=args.model,
     )
 
     # 2. Phase 3.5: Structural Integrity Pass (Deterministic Fixes)

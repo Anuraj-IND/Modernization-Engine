@@ -4,8 +4,8 @@ llm_transformer.py  (same_language)
 
 import re
 import json
-import urllib.request
-import urllib.error
+
+from google import genai
 
 try:
     import tree_sitter_java
@@ -16,52 +16,35 @@ except Exception as e:
     _TS_AVAILABLE = False
     print(f"[WARNING] tree-sitter-java not available — syntax validation disabled. ({e})")
 
-OLLAMA_URL    = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "qwen2.5-coder:14b"
+GEMMA_API_KEY  = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+_genai_client  = genai.Client(api_key=GEMMA_API_KEY)
+DEFAULT_MODEL  = "gemma-4-31b-it"
 
-def call_ollama(prompt: str, model: str = DEFAULT_MODEL) -> str:
+def call_gemma(prompt: str, model: str = DEFAULT_MODEL) -> str:
     system_rules = (
-        "You are a Senior Java 21 Architect. Your goal is to REFACTOR legacy code. "
-        "STRICT RULES:\n"
-        "1. REMOVE all Hungarian notation (prefixes like m_, str_, b_, vct_).\n"
-        "2. REPLACE Vector with ArrayList and Hashtable with HashMap.\n"
-        "3. USE modern Java 21 syntax: Switch expressions (->), records, and text blocks.\n"
-        "4. FIX resource leaks: Use try-with-resources for JDBC/IO.\n"
-        "5. DELETE Applet/RMI logic.\n"
-        "6. Return ONLY the modernized code. No conversation."
+        "You are a Senior Java 21 Architect. Your goal is to evolve legacy code into modern, performance-oriented Java 21+ architecture.\n\n"
+        "1. **ARCHITECTURAL EVOLUTION**: Beyond fixing syntax, modernize patterns. Use Virtual Threads (Loom) for executors, "
+        "Sequenced Collections (getFirst/getLast), and Pattern Matching for switch.\n"
+        "2. **STRICT COMPILATION**: If a called method declares 'throws X', propagate it or catch it. Never drop exception signatures.\n"
+        "3. **SEMANTIC REDUCTIONS**: Convert POJOs to records. Refactor legacy loops into Stream API.\n"
+        "4. **MODERN VISIBILITY**: Use qualified names (Outer.Nested) for cross-package visibility of nested types.\n"
+        "Return ONLY the modernized Java source. No markdown. No explanation."
     )
 
-    payload = json.dumps({
-        "model": model,
-        "system": system_rules,
-        "prompt": prompt,
-        "stream": True,
-        "options": {
-            "num_predict": -1,
-            "num_ctx": 32768,  # Bumped for 32B model
-            "temperature": 0.1,
-            "top_p": 0.9
-        }
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        OLLAMA_URL, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
+    full_prompt = f"{system_rules}\n\n{prompt}"
     try:
         full_response = []
-        with urllib.request.urlopen(req, timeout=3600) as resp:
-            for line in resp:
-                if line:
-                    chunk = json.loads(line.decode("utf-8"))
-                    if "response" in chunk:
-                        text_chunk = chunk["response"]
-                        full_response.append(text_chunk)
-                        print(text_chunk, end="", flush=True)
+        for chunk in _genai_client.models.generate_content_stream(
+            model=model,
+            contents=full_prompt,
+        ):
+            if chunk.text:
+                full_response.append(chunk.text)
+                print(chunk.text, end="", flush=True)
         print()
         return "".join(full_response).strip()
     except Exception as e:
-        raise RuntimeError(f"Ollama failed: {e}")
+        raise RuntimeError(f"Gemma API failed: {e}")
 
 def validate_java_syntax(source: str) -> tuple[bool, str]:
     if not _TS_AVAILABLE:
@@ -115,7 +98,7 @@ class LLMTransformer:
     def transform(self, prompt: str, file_id: str) -> tuple[str | None, str | None]:
         for attempt in range(1, 3):
             try:
-                raw = call_ollama(prompt, self.model)
+                raw = call_gemma(prompt, self.model)
             except RuntimeError as e:
                 return None, str(e)
 

@@ -331,7 +331,7 @@ class QueryEngine:
         total ≈ 1836 tokens — within 2048 limit.
         """
         if self.llama_qe is not None:
-            print("  [using LlamaIndex chunked retrieval → top-3 chunks × 512 tokens]",
+            print("  [using LlamaIndex chunked retrieval -> top-3 chunks x 512 tokens]",
                   flush=True)
             # Augment the query with the registry so the LLM is grounded
             augmented_query = (
@@ -442,6 +442,6 @@ def _truncate(text: str, limit: int) -> str:
     if cutoff == -1:
         cutoff = limit
     removed = len(text) - cutoff
-    print(f"  [context truncated: {len(text)} → {cutoff} chars, {removed} removed]",
+    print(f"  [context truncated: {len(text)} -> {cutoff} chars, {removed} removed]",
           flush=True)
     return text[:cutoff] + f"\n\n[... {removed} chars truncated to fit GPU memory ...]"

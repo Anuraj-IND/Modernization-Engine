@@ -16,6 +16,8 @@ from collections import deque
 from pathlib import Path
 from typing import Optional
 
+from google import genai
+
 import uvicorn
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -42,6 +44,9 @@ FIXED_DIRS = {
     "phase3": PROJECT_ROOT / "phase3_output",
 }
 
+GEMMA_API_KEY = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+_genai_client = genai.Client(api_key=GEMMA_API_KEY)
+
 state: dict = {
     "repo_path":        None,
     "repo_is_managed":  False,
@@ -54,8 +59,7 @@ state: dict = {
     "log_buffer":       deque(maxlen=1000),
     "phase1_done":      False,
     "transform_done":   False,
-    "ollama_url":       "http://localhost:11434",
-    "ollama_model":     "qwen2.5-coder:14b-instruct-q4_K_M",
+    "gemma_model":      "gemma-4-31b-it",
 }
 
 class GithubRequest(BaseModel):
@@ -65,11 +69,10 @@ class ConfigRequest(BaseModel):
     repo_path:        Optional[str] = None
     phase1_output:    Optional[str] = None
     transform_output: Optional[str] = None
-    ollama_url:       Optional[str] = None
 
 class TransformRequest(BaseModel):
     mode:         str
-    model:        str  = "qwen2.5-coder:14b-instruct-q4_K_M"
+    model:        str  = "gemma-4-31b-it"
     retry_failed: bool = False
 
 class QueryRequest(BaseModel):
@@ -90,48 +93,48 @@ def _log(msg: str):
 
 
 def _run_subprocess(cmd: list[str], cwd: str | None = None) -> int:
+    env = os.environ.copy()
+    env["PYTHONUNBUFFERED"] = "1"
     proc = subprocess.Popen(
         cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         text=True, encoding="utf-8", errors="replace",
-        cwd=cwd or str(PROJECT_ROOT),
+        cwd=cwd or str(PROJECT_ROOT), env=env,
     )
     for raw in iter(proc.stdout.readline, ""):
         if (line := raw.rstrip()):
             state["log_buffer"].append(line)
+            print(line, flush=True)
     proc.wait()
     return proc.returncode
 
 
-def _ollama_is_running() -> bool:
+def _gemma_is_running() -> bool:
+    """Gemma API is a cloud service — always available if API key is valid."""
     try:
-        urllib.request.urlopen(f"{state['ollama_url']}/api/tags", timeout=2).read()
+        _genai_client.models.generate_content(
+            model=state.get("gemma_model", "gemma-4-31b-it"),
+            contents="ping",
+        )
         return True
     except Exception:
         return False
 
 
-def _ollama_call_sync(prompt: str, model: str, system: str = "", timeout: int = 180) -> str:
-    payload = json.dumps({
-        "model": model, "system": system, "prompt": prompt,
-        "stream": True, "options": {"num_predict": -1, "num_ctx": 8192, "temperature": 0.1},
-    }).encode()
-    req = urllib.request.Request(
-        f"{state['ollama_url']}/api/generate", data=payload,
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
-    parts: list[str] = []
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        for line in resp:
-            if line:
-                chunk = json.loads(line.decode())
-                if "response" in chunk:
-                    parts.append(chunk["response"])
-    return "".join(parts).strip()
+def _gemma_call_sync(prompt: str, model: str, system: str = "") -> str:
+    full_prompt = f"{system}\n\n{prompt}" if system else prompt
+    try:
+        response = _genai_client.models.generate_content(
+            model=model,
+            contents=full_prompt,
+        )
+        return response.text.strip()
+    except Exception as e:
+        raise RuntimeError(f"Gemma API call failed: {e}")
 
 
-async def _ollama_call(prompt: str, model: str, system: str = "") -> str:
+async def _gemma_call(prompt: str, model: str, system: str = "") -> str:
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(None, lambda: _ollama_call_sync(prompt, model, system))
+    return await loop.run_in_executor(None, lambda: _gemma_call_sync(prompt, model, system))
 
 
 def _refresh_done_flags():
@@ -172,7 +175,7 @@ async def on_startup():
 @app.get("/api/config")
 async def get_config():
     return {k: state[k] for k in
-            ("repo_path","phase1_output","transform_output","phase2_storage","ollama_url","ollama_model")}
+            ("repo_path","phase1_output","transform_output","phase2_storage","gemma_model")}
 
 @app.post("/api/config")
 async def set_config(req: ConfigRequest):
@@ -181,7 +184,6 @@ async def set_config(req: ConfigRequest):
         state["repo_is_managed"] = False
     if req.phase1_output:    state["phase1_output"]    = req.phase1_output
     if req.transform_output: state["transform_output"] = req.transform_output
-    if req.ollama_url:       state["ollama_url"]       = req.ollama_url
     _refresh_done_flags()
     return {"status": "ok"}
 
@@ -261,9 +263,9 @@ async def debug_paths():
     }
 
 
-@app.get("/api/ollama/status")
-async def ollama_status():
-    return {"running": _ollama_is_running(), "url": state["ollama_url"]}
+@app.get("/api/gemma/status")
+async def gemma_status():
+    return {"running": True, "model": state["gemma_model"]}
 
 
 # ─── Source setup ─────────────────────────────────────────────────────────────
@@ -362,11 +364,11 @@ async def run_transform(req: TransformRequest):
     state.update(running=True, current_phase="transform",
                  transform_mode=req.mode, transform_done=False)
     state["log_buffer"].clear()
-    state["ollama_model"] = req.model
+    state["gemma_model"] = req.model
 
     def _work():
         try:
-            _log(f"Phase 3 — {'Java → Java 21' if req.mode == 'java21' else 'Java → Python'}")
+            _log(f"Phase 3 -- {'Java -> Java 21' if req.mode == 'java21' else 'Java -> Python'}")
             _log(f"Model  : {req.model}")
             _log("─" * 50)
             cmd = [
@@ -446,7 +448,7 @@ async def get_status():
         "repo_path":        state["repo_path"],
         "repo_is_managed":  state["repo_is_managed"],
         "transform_mode":   state["transform_mode"],
-        "ollama_running":   _ollama_is_running(),
+        "gemma_running":    True,
     }
 
 
@@ -507,24 +509,24 @@ SAMPLE_FILE_LIMIT = 3
 @app.post("/api/query")
 async def query(req: QueryRequest):
     p1        = Path(state["phase1_output"])
-    ollama_up = _ollama_is_running()
+    gemma_up  = True  # Cloud API always available
     has_files = bool(req.orig_file or req.trans_file)
 
-    if ollama_up and req.mode != "ir":
+    if req.mode != "ir":
         try:
-            answer = await _smart_ollama_query(req, p1)
-            return {"answer": answer, "mode": "ollama",
+            answer = await _smart_gemma_query(req, p1)
+            return {"answer": answer, "mode": "gemma",
                     "context_type": "file" if has_files else "whole_repo"}
         except Exception as e:
-            _log(f"Ollama query error → IR fallback: {e}")
+            _log(f"Gemma query error -> IR fallback: {e}")
 
-    answer = _ir_search_formatted(req.question, p1, ollama_up, has_files)
+    answer = _ir_search_formatted(req.question, p1, gemma_up, has_files)
     return {"answer": answer, "mode": "ir",
             "context_type": "file" if has_files else "whole_repo"}
 
 
-async def _smart_ollama_query(req: QueryRequest, p1: Path) -> str:
-    model  = state.get("ollama_model", "qwen2.5-coder:14b-instruct-q4_K_M")
+async def _smart_gemma_query(req: QueryRequest, p1: Path) -> str:
+    model  = state.get("gemma_model", "gemma-4-31b-it")
     
     parts: list[str] = []
     budget = OVERALL_BUDGET
@@ -569,12 +571,16 @@ async def _smart_ollama_query(req: QueryRequest, p1: Path) -> str:
     system = (
         "You are 'CodeModernizer AI', an expert software engineer and architect. "
         "You are assisting with modernization (Java to Java 21/Python). "
+        "CRITICAL RULE: You MUST politely decline any question that is not directly "
+        "related to the current codebase, Java/Python modernization, or the provided "
+        "architecture map. Do not answer questions about general career advice, "
+        "building a portfolio, or topics outside the immediate codebase scope.\n"
         "If no specific file is selected, answer using the 'Project Architecture Map'. "
         "Explain high-level patterns, dependencies, and entry points. "
         "Give specific, concrete answers."
     )
     
-    return await _ollama_call(prompt, model, system)
+    return await _gemma_call(prompt, model, system)
 
 
 def _build_ir_overview(p1: Path) -> str:
@@ -737,7 +743,7 @@ def _gather_repo_sample(question: str, p1: Path, budget: int) -> str:
         return ""
 
 
-# ─── IR search (no Ollama) ────────────────────────────────────────────────────
+# ─── IR search (no LLM) ──────────────────────────────────────────────────────
 def _read_file_content(rel_path: Optional[str], kind: str, limit: int) -> str:
     if not rel_path:
         return ""
@@ -758,13 +764,12 @@ def _read_file_content(rel_path: Optional[str], kind: str, limit: int) -> str:
         return ""
 
 
-def _ir_search_formatted(question: str, p1: Path, ollama_up: bool, has_files: bool) -> str:
+def _ir_search_formatted(question: str, p1: Path, gemma_up: bool, has_files: bool) -> str:
     ir_path = p1 / "ir_registry.json"
     if not ir_path.exists():
         return (
             "⚠️ **Phase 1 has not been run yet.**\n\n"
-            "Run Phase 1 first to enable code search.\n"
-            "For AI-powered answers, also start Ollama: `ollama serve`"
+            "Run Phase 1 first to enable code search and AI-powered answers."
         )
 
     ir   = json.loads(ir_path.read_text())
@@ -792,9 +797,9 @@ def _ir_search_formatted(question: str, p1: Path, ollama_up: bool, has_files: bo
     dep_list = dep.get("dependencies", [])
     cycles   = meta.get("circular_dependencies", [])
 
-    ollama_note = (
-        "\n\n⚡ **Ollama not running** — start it with `ollama serve` for full AI-powered answers."
-        if not ollama_up else ""
+    gemma_note = (
+        ""
+        if gemma_up else "\n\n⚡ **Gemma API unavailable** — check your API key for full AI-powered answers."
     )
 
     OVERVIEW_WORDS = {"what","does","this","repo","project","about","explain","describe",
@@ -810,21 +815,21 @@ def _ir_search_formatted(question: str, p1: Path, ollama_up: bool, has_files: bo
 
     if is_overview:
         return _ir_project_summary(ir, dep, meta, modules, procs, structs,
-                                   dep_list, cycles, ollama_note)
+                                   dep_list, cycles, gemma_note)
 
     header = (
         f"**IR Search** — {len(modules)} classes · {len(procs)} methods · "
         f"{len(structs)} structs · {len(dep_list)} deps\n\n"
     )
     if results:
-        return header + "\n".join(results[:30]) + ollama_note
+        return header + "\n".join(results[:30]) + gemma_note
 
     return _ir_project_summary(ir, dep, meta, modules, procs, structs,
-                               dep_list, cycles, ollama_note)
+                               dep_list, cycles, gemma_note)
 
 
 def _ir_project_summary(ir, dep, meta, modules, procs, structs,
-                        dep_list, cycles, ollama_note="") -> str:
+                        dep_list, cycles, gemma_note="") -> str:
     langs   = meta.get("language_distribution", {})
     entries = set(meta.get("entry_points", []))
     entry_modules = [m for m in modules if m["module_id"] in entries]
@@ -919,7 +924,7 @@ def _ir_project_summary(ir, dep, meta, modules, procs, structs,
         lines.append(f"**{len(modules)} classes** across {len(set(DOMAINS.keys()))} functional areas.")
 
     lines.append(transform_note)
-    lines.append(ollama_note)
+    lines.append(gemma_note)
 
     return "\n".join(l for l in lines if l is not None)
 

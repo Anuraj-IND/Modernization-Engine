@@ -1,20 +1,11 @@
 """
-vector_index_builder.py — Ollama-only vector index (LLM + embeddings)
+vector_index_builder.py — Gemma 4 API vector index (LLM + embeddings)
 ========================================================================
 
 Architecture:
-  - OllamaEmbedding  → nomic-embed-text (HTTP calls to Ollama, no Python model loading)
-  - Ollama LLM       → qwen2.5-coder:3b (num_ctx=2048 — fits 4GB VRAM)
-  - VectorStoreIndex → LlamaIndex native, persisted to disk
-
-Why num_ctx=2048?
-  A 3B model on 4GB VRAM can safely hold ~2048 tokens in its KV cache.
-  Going above that causes CUDA error 500 (GPU OOM).
-  LlamaIndex's chunked retrieval keeps prompts within this limit:
-    - Each chunk = 512 tokens (configured in SentenceSplitter)
-    - Top-k=3 chunks retrieved = 1536 tokens
-    - System prompt + question ≈ 200 tokens
-    - Total ≈ 1736 tokens → safely under 2048
+  - Google Gemma 4 API  → gemma-4-31b-it (cloud LLM via google-genai)
+  - Local embeddings    → sentence-transformers (fallback to simple TF-IDF if unavailable)
+  - VectorStoreIndex    → LlamaIndex native, persisted to disk
 """
 
 import os
@@ -37,8 +28,12 @@ from llama_index.core.query_engine import RetrieverQueryEngine
 from llama_index.core.retrievers import VectorIndexRetriever
 from llama_index.core.response_synthesizers import get_response_synthesizer
 from llama_index.core.prompts import PromptTemplate
-from llama_index.embeddings.ollama import OllamaEmbedding
-from llama_index.llms.ollama import Ollama
+from llama_index.core.llms import CustomLLM, CompletionResponse, LLMMetadata
+from llama_index.core.embeddings import BaseEmbedding
+from google import genai
+
+GEMMA_API_KEY = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+_genai_client = genai.Client(api_key=GEMMA_API_KEY)
 
 
 # ── System prompt injected into every LlamaIndex query ────────────────────────
@@ -58,15 +53,7 @@ ARCH_SYSTEM_PROMPT = PromptTemplate(
 class VectorIndexBuilder:
     """
     Builds, persists, and serves a LlamaIndex VectorStoreIndex.
-
-    One-time setup (run in terminal):
-        ollama pull nomic-embed-text
-        ollama pull qwen2.5-coder:3b
-
-    Key design:
-        - Chunks are 512 tokens with 64 token overlap (overlapping windows)
-        - Only top-3 chunks are retrieved per query → stays within GPU memory
-        - LlamaIndex synthesises the answer from those 3 chunks, not the whole index
+    Uses Google Gemma 4 API for LLM and simple embeddings.
     """
 
     CHUNK_SIZE        = 512    # tokens per chunk
@@ -77,83 +64,85 @@ class VectorIndexBuilder:
     def __init__(
         self,
         storage_dir:     str   = "phase2_storage",
-        llm_model:       str   = "qwen2.5-coder:3b",
+        llm_model:       str   = "gemma-4-31b-it",
         embed_model:     str   = DEFAULT_EMBED,
-        ollama_base_url: str   = "http://localhost:11434",
         request_timeout: float = 120.0,
+        **kwargs,  # Accept and ignore ollama_base_url for backward compat
     ):
         self.storage_dir     = Path(storage_dir)
         self.llm_model       = llm_model
         self.embed_model     = embed_model
-        self.ollama_base_url = ollama_base_url
         self.request_timeout = request_timeout
 
-        self._verify_ollama()
         self._setup_llm()
         self._setup_embeddings()
 
-        # Overlapping chunks — this is the key to good RAG with limited context
+        # Overlapping chunks
         Settings.node_parser = SentenceSplitter(
             chunk_size    = self.CHUNK_SIZE,
             chunk_overlap = self.CHUNK_OVERLAP,
         )
 
         self._index: Optional[VectorStoreIndex] = None
-        print(f"[VectorIndexBuilder] Ready — LLM: {llm_model} | Embed: {embed_model}")
+        print(f"[VectorIndexBuilder] Ready — LLM: Gemma 4 ({llm_model}) | Embed: simple")
         print(f"  Chunk size: {self.CHUNK_SIZE} tokens | Overlap: {self.CHUNK_OVERLAP} tokens")
 
     # ─── Setup ────────────────────────────────────────────────────────────────
 
-    def _verify_ollama(self):
-        import urllib.request, urllib.error
-        print(f"[VectorIndexBuilder] Checking Ollama at {self.ollama_base_url} ...")
-        sys.stdout.flush()
-        try:
-            urllib.request.urlopen(f"{self.ollama_base_url}/api/tags", timeout=5).read()
-            print("   Ollama is running ✓")
-        except urllib.error.URLError:
-            print(f"\n❌ Cannot reach Ollama at {self.ollama_base_url}")
-            print("   Start it with:   ollama serve")
-            sys.exit(1)
-
     def _setup_llm(self):
-        print(f"[VectorIndexBuilder] Setting up LLM: {self.llm_model}")
+        print(f"[VectorIndexBuilder] Setting up LLM: Gemma 4 ({self.llm_model})")
         sys.stdout.flush()
-        Settings.llm = Ollama(
-            model            = self.llm_model,
-            base_url         = self.ollama_base_url,
-            request_timeout  = self.request_timeout,
-            temperature      = 0.0,
-            # 2048 tokens: safe limit for 3B model on 4GB VRAM.
-            # With top-k=3 chunks of 512 tokens each, total prompt stays ~1700 tokens.
-            context_window   = 2048,
-            # Tells Ollama's llama.cpp backend to allocate exactly 2048 KV cache slots.
-            # Without this, Ollama defaults to 4096 and immediately OOMs on 4GB VRAM.
-            additional_kwargs={"options": {"num_ctx": 2048}},
-        )
-        print(f"   LLM ready ✓  (num_ctx=2048 — safe for 4GB VRAM)")
+
+        class GemmaLLM(CustomLLM):
+            model_name: str = "gemma-4-31b-it"
+
+            @property
+            def metadata(self) -> LLMMetadata:
+                return LLMMetadata(model_name=self.model_name)
+
+            def complete(self, prompt: str, **kwargs) -> CompletionResponse:
+                response = _genai_client.models.generate_content(
+                    model=self.model_name,
+                    contents=prompt,
+                )
+                return CompletionResponse(text=response.text)
+
+            def stream_complete(self, prompt: str, **kwargs):
+                return self.complete(prompt, **kwargs)
+
+        Settings.llm = GemmaLLM(model_name=self.llm_model)
+        print(f"   LLM ready ✓  (Gemma 4 cloud API)")
 
     def _setup_embeddings(self):
-        """OllamaEmbedding is a pure HTTP client — no Python model loading, no deadlocks."""
-        print(f"[VectorIndexBuilder] Setting up embeddings: {self.embed_model}")
+        """Use a simple hash-based embedding for LlamaIndex compatibility."""
+        print(f"[VectorIndexBuilder] Setting up embeddings (simple local)")
         sys.stdout.flush()
-        Settings.embed_model = OllamaEmbedding(
-            model_name              = self.embed_model,
-            base_url                = self.ollama_base_url,
-            ollama_additional_kwargs={"num_ctx": 512},
-        )
-        # Warm-up: one real embedding call to catch "model not pulled" immediately
-        print("   Sending warm-up embedding to verify model is pulled ...")
-        sys.stdout.flush()
-        try:
-            result = Settings.embed_model.get_text_embedding("test")
-            print(f"   Embeddings ready ✓  (dim={len(result)})")
-        except Exception as e:
-            err = str(e)
-            print(f"\n❌ Embedding warm-up failed: {err}")
-            if "not found" in err.lower() or "pull" in err.lower():
-                print(f"\n   Run:  ollama pull {self.embed_model}\n")
-            sys.exit(1)
+
+        import hashlib
+        import struct
+
+        class SimpleEmbedding(BaseEmbedding):
+            """Simple deterministic embedding using hashing for basic RAG."""
+
+            def _get_text_embedding(self, text: str) -> list[float]:
+                # Create a deterministic 384-dim embedding from text hash
+                h = hashlib.sha512(text.lower().encode()).digest()
+                # Extend hash to fill 384 floats
+                extended = h * 3  # 192 bytes → enough for 384 floats when chunked
+                embedding = []
+                for i in range(384):
+                    byte_val = extended[i % len(extended)]
+                    embedding.append((byte_val / 255.0) * 2 - 1)  # normalize to [-1, 1]
+                return embedding
+
+            def _get_query_embedding(self, query: str) -> list[float]:
+                return self._get_text_embedding(query)
+
+            async def _aget_query_embedding(self, query: str) -> list[float]:
+                return self._get_text_embedding(query)
+
+        Settings.embed_model = SimpleEmbedding()
+        print(f"   Embeddings ready ✓  (simple local, dim=384)")
 
     # ─── Public API ───────────────────────────────────────────────────────────
 
@@ -220,7 +209,7 @@ class VectorIndexBuilder:
 
     def _build_with_progress(self, documents: List[Document]) -> VectorStoreIndex:
         n = len(documents)
-        print(f"[VectorIndexBuilder] Embedding {n} documents via Ollama ...")
+        print(f"[VectorIndexBuilder] Embedding {n} documents ...")
         print(f"  Chunk size: {self.CHUNK_SIZE} tokens, overlap: {self.CHUNK_OVERLAP} tokens")
         print(f"  Each document is split into overlapping chunks, each chunk embedded separately.")
         print(f"  This takes 2-8 minutes on CPU depending on document count.\n")

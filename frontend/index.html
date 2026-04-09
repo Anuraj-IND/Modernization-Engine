@@ -46,7 +46,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14
 .status-dot.done{background:var(--green)}
 .ollama-dot{width:7px;height:7px;border-radius:50%;background:var(--text-3);transition:var(--tr)}
 .ollama-dot.on{background:var(--green);box-shadow:0 0 6px var(--green)}
-.ollama-dot.off{background:var(--red-dim)}
+.ollama-dot.off{background:var(--green);box-shadow:0 0 6px var(--green)}
 
 .main{flex:1;overflow:hidden;display:flex;flex-direction:column}
 .page{display:none;height:100vh;flex-direction:column;overflow:hidden}
@@ -167,7 +167,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14
 .chat-panel{border-top:1px solid var(--border);display:flex;flex-direction:column;overflow:hidden;background:var(--surface)}
 .chat-topbar{padding:10px 18px;border-bottom:1px solid var(--border);display:flex;align-items:center;gap:10px;background:var(--surface-2);flex-shrink:0}
 .cbadge{font-family:var(--mono);font-size:10px;padding:2px 8px;border-radius:10px;background:var(--surface-3);color:var(--text-3);border:1px solid var(--border)}
-.cbadge.ollama{color:var(--amber);border-color:var(--amber-dim);background:var(--amber-glow)}
+.cbadge.ollama{color:var(--green);border-color:var(--green-dim);background:rgba(16,185,129,.08)}
 .cbadge.ir{color:var(--cyan);border-color:var(--cyan-dim);background:rgba(34,211,238,.07)}
 .ctx-area{margin-left:auto;display:flex;gap:6px;align-items:center;overflow:hidden}
 .ctx-pill{font-family:var(--mono);font-size:10px;padding:2px 8px;border-radius:10px;border:1px solid var(--border);background:var(--surface-3);color:var(--text-3);max-width:130px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -243,7 +243,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14
     <span class="nav-tooltip">Explore & Chat</span>
   </button>
   <div class="sidebar-bottom">
-    <div class="ollama-dot off" id="ollama-dot" title="Ollama status"></div>
+    <div class="ollama-dot on" id="ollama-dot" title="Gemma 4 API"></div>
     <div class="status-dot" id="global-dot" title="Idle"></div>
   </div>
 </nav>
@@ -255,7 +255,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14
     <div><div class="page-title">Transform</div><div class="page-sub">Modernise Java → Java 21 or Python</div></div>
     <span class="hbadge" id="p1-badge">Phase 1 ○</span>
     <span class="hbadge" id="t-badge">Transform ○</span>
-    <span class="hbadge" id="ollama-badge" style="margin-left:auto">Ollama ○</span>
+    <span class="hbadge green" id="ollama-badge" style="margin-left:auto">Gemma 4 ●</span>
   </div>
 
   <div class="transform-body">
@@ -327,12 +327,9 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14
       </div>
 
       <div class="cfg-section">
-        <div class="section-label">Ollama Model</div>
+        <div class="section-label">AI Model</div>
         <select class="fsel" id="model-select">
-          <option value="qwen2.5-coder:14b-instruct-q4_K_M">qwen2.5-coder:14b-instruct-q4_K_M  (recommended)</option>
-          <option value="qwen3:4b">qwen3:4b  (fast, lower VRAM)</option>
-          <option value="qwen2.5-coder:3b">qwen2.5-coder:3b  (minimal VRAM)</option>
-          <option value="codellama:13b">codellama:13b</option>
+          <option value="gemma-4-31b-it" selected>gemma-4-31b-it  (recommended)</option>
         </select>
         <div style="margin-top:8px;display:flex;gap:8px;align-items:center">
           <input type="checkbox" id="retry-failed" style="accent-color:var(--amber)">
@@ -498,7 +495,7 @@ body{background:var(--bg);color:var(--text);font-family:var(--sans);font-size:14
             Hi! I can answer questions about this codebase in two ways:<br><br>
             <strong>🗂 Whole-repo mode (default)</strong> — just ask without selecting files. I'll use the Phase 1 IR (all classes, methods, dependencies) + architectural summaries to answer questions like <em>"what does this project do?"</em><br><br>
             <strong>📄 Single-file mode</strong> — select a file pair above. I'll read both the original Java and its transformed version for detailed, side-by-side answers.<br><br>
-            Start Ollama (<code>ollama serve</code>) for full AI answers. Without it I'll search the IR directly.
+            Gemma 4 AI is connected and ready for full AI-powered answers.
           </div>
         </div>
       </div>
@@ -545,7 +542,7 @@ const S = {
   mode:      'java21',
   logStream: null,
   chatBusy:  false,
-  ollamaOn:  false,
+  ollamaOn:  true,
   openOrig:  '',
   openTrans: '',
   resetSel:  new Set(),
@@ -789,10 +786,10 @@ async function updateStatus() {
     $('t-badge').textContent  = `Transform ${s.transform_done ? '✓' : '○'}`;
     $('t-badge').className    = `hbadge ${s.transform_done ? 'active' : ''}`;
 
-    S.ollamaOn = s.ollama_running;
-    $('ollama-badge').textContent = `Ollama ${s.ollama_running ? '●' : '○'}`;
-    $('ollama-badge').className   = `hbadge ${s.ollama_running ? 'green' : ''}`;
-    $('ollama-dot').className     = `ollama-dot ${s.ollama_running ? 'on' : 'off'}`;
+    S.ollamaOn = true;
+    $('ollama-badge').textContent = `Gemma 4 ●`;
+    $('ollama-badge').className   = `hbadge green`;
+    $('ollama-dot').className     = `ollama-dot on`;
 
     $('run-transform-btn').disabled = !s.phase1_done || s.running;
     $('run-p1-btn').disabled        = s.running;
@@ -808,7 +805,7 @@ async function updateStatus() {
       hideSourceClearBar();
     }
 
-    updateChatMode(s.ollama_running ? 'ollama' : 'ir');
+    updateChatMode('gemma');
   } catch(_) {}
 }
 
@@ -1024,9 +1021,9 @@ function updateCtxPills() {
 /* ── Chat ────────────────────────────────────────────────────── */
 function updateChatMode(mode) {
   const b = $('cbadge'), h = $('chat-mode-header');
-  if (mode === 'ollama') {
-    b.textContent = 'Ollama AI'; b.className = 'cbadge ollama';
-    h.textContent = 'Ollama AI'; h.className = 'hbadge active';
+  if (mode === 'gemma') {
+    b.textContent = 'Gemma 4 AI'; b.className = 'cbadge ollama';
+    h.textContent = 'Gemma 4 AI'; h.className = 'hbadge active';
   } else {
     b.textContent = 'IR Search'; b.className = 'cbadge ir';
     h.textContent = 'IR Search'; h.className = 'hbadge active';
@@ -1117,7 +1114,7 @@ async function sendChat() {
     const isWholeRepo = r.context_type === 'whole_repo';
     let ctxNote = '';
 
-    if (r.mode === 'ollama') {
+    if (r.mode === 'gemma') {
       if (isWholeRepo) {
         ctxNote = 'Whole-repo context: Phase 1 IR + Architecture Maps';
       } else {

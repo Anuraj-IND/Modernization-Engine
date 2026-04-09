@@ -52,8 +52,9 @@ When adding a replacement API import, add it to the import list.
 def assemble_prompt(
     current_file_path: Path,
     current_source: str,
-    dep_stubs: str,
+    dep_stubs_dict: dict[str, str], # node_id -> stub
     target_version: int,
+    direct_dep_ids: list[str] = None
 ) -> str:
     rules = get_rules(target_version)
 
@@ -63,19 +64,43 @@ def assemble_prompt(
             f"single-file budget of {FILE_RESERVE} chars. Split the file before processing."
         )
 
-    if dep_stubs and len(dep_stubs) > DEP_BUDGET:
-        dep_stubs = dep_stubs[:DEP_BUDGET] + "\n// [dependency stubs truncated]"
+    # ── Identify Direct vs Indirect (Implicit/Wildcard) ──
+    direct_ids = set(direct_dep_ids or [])
+    
+    # Process stubs into a single string
+    processed_stubs = []
+    current_budget = DEP_BUDGET
+    
+    for mid, stub_text in dep_stubs_dict.items():
+        # NOTE: KnowledgeBase already stores stubs (signatures only). 
+        # We don't need to re-extract unless we want an EVEN LIGHTER version.
+        # For now, we use the KB stub as is.
+        prefix = "// ORIGIN: " + (mid if mid in direct_ids else f"{mid} (Implicit Dependency)")
+        full_stub = f"{prefix}\n{stub_text.strip()}"
+        
+        if len(full_stub) > current_budget:
+            processed_stubs.append("// [stubs truncated due to budget]")
+            break
+        
+        processed_stubs.append(full_stub)
+        current_budget -= len(full_stub)
+
+    dep_stubs_str = "\n\n".join(processed_stubs)
+    rules = get_rules(target_version)
 
     parts = []
     parts.append(DISCONTINUED_API_RULE.strip())
     parts.append(rules.strip())
 
-    if dep_stubs.strip():
+    if dep_stubs_str.strip():
         parts.append(
-            "## Dependency Interface Stubs\n"
-            "These are the PUBLIC interfaces of files this file depends on.\n"
-            "Use them to understand what types and methods are available — do NOT transform them.\n\n"
-            + dep_stubs.strip()
+            "## Dependency Interface Stubs (CRITICAL — READ CAREFULLY)\n"
+            "These are the PUBLIC signatures of files this file depends on.\n"
+            "Use them to understand what types and methods are available — do NOT transform them.\n"
+            "**NESTED TYPES**: If you see a record defined INSIDE a class/interface in these stubs, "
+            "you MUST access it using the qualified name (e.g., `Outer.Nested`) unless it is "
+            "local to the file.\n\n"
+            + dep_stubs_str.strip()
         )
 
     parts.append(
@@ -94,14 +119,81 @@ def assemble_prompt(
         "3. Do NOT remove imports still used after your transformations.\n"
         "4. If none of the rules apply AND no discontinued APIs are present, "
         "return the file EXACTLY as given.\n"
-        "5. Output raw Java source only. No markdown fences. No explanation. No comments about changes."
+        "5. Output raw Java source only. No markdown fences. No explanation. No comments about changes.\n"
+        "6. The output MUST COMPILE. Check the Dependency Interface Stubs above: "
+        "if any method you call declares 'throws SomeException', your calling method "
+        "MUST either catch it or add the same 'throws' to its own signature.\n"
+        "7. Do NOT silently swallow checked exceptions — propagate them with 'throws'.\n"
+        "8. **HEALING/FIX LOOP**: If you see 'cannot find symbol' for a type used in the code, "
+        "check the 'Dependency Interface Stubs' section. If the type is defined INSIDE another type "
+        "(e.g., as a nested record or class), you MUST use the qualified name (e.g., `Outer.Nested`) "
+        "rather than re-defining it locally. NEVER define missing types inside the file being transformed."
     )
 
     return "\n\n---\n\n".join(parts)
 
 
+def extract_java_signatures(source: str) -> str:
+    """
+    Extracts class/interface/record/enum declarations and method signatures,
+    stripping all method/static block bodies to save context tokens.
+    """
+    # 1. Strip comments
+    source = re.sub(r"/\*.*?\*/", "", source, flags=re.DOTALL)
+    source = re.sub(r"//.*", "", source)
+    
+    lines = source.splitlines()
+    signatures = []
+    
+    in_class_body = False
+    
+    for line in lines:
+        stripped = line.strip()
+        if not stripped:
+            continue
+            
+        # Keep package and imports
+        if stripped.startswith("package ") or stripped.startswith("import "):
+            signatures.append(stripped)
+            continue
+            
+        # Class/Interface/Enum/Record header
+        if re.search(r"\b(class|interface|enum|record)\b", stripped):
+            in_class_body = True
+            # Keep the header line (up to opening brace if present)
+            signatures.append(re.sub(r"\{.*", "{", stripped))
+            continue
+            
+        # Method signature (simplified heuristic)
+        # Look for public/protected/private or return types followed by identifier and (
+        if in_class_body and _looks_like_method_start(stripped):
+            # Capture the signature up to the brace or semicolon
+            sig = re.sub(r"\{.*", " { /* body removed */ }", stripped)
+            if not sig.endswith(";") and not sig.endswith("}"):
+                sig += ";"
+            signatures.append("    " + sig)
+            
+        # Close class body if we see a lonely brace (simplification)
+        if stripped == "}":
+            signatures.append("}")
+            in_class_body = False
+
+    return "\n".join(signatures)
+
+
 def estimate_tokens(prompt: str) -> int:
     return len(prompt) // 4
+
+
+def _looks_like_method_start(stripped: str) -> bool:
+    """Heuristic: does this stripped line look like a method or constructor declaration?"""
+    modifiers = r'\b(public|protected|private|static|final|abstract|synchronized|native|default|strictfp)\b'
+    if re.search(modifiers, stripped) and '(' in stripped:
+        return True
+    # Package-private constructor: UpperCamelCase followed by (
+    if re.match(r'[A-Z]\w*\s*\(', stripped):
+        return True
+    return False
 
 
 # ── Chunking helpers ──────────────────────────────────────────────────────────

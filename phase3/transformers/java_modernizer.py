@@ -581,6 +581,273 @@ class R13_InstanceofPatternMatch(TransformRule):
 
 
 # ==============================================================================
+# R14 — Verbose POJOs → Records  [Java 16+]
+# ==============================================================================
+
+class R14_PojoToRecord(TransformRule):
+    name             = "R14_PojoToRecord"
+    min_java_version = 16
+
+    _LOMBOK_ANNOTATIONS = {"Data", "Getter", "Setter", "NoArgsConstructor", "AllArgsConstructor"}
+
+    def find_patches(self, root, src: bytes) -> List[Patch]:
+        patches = []
+        for node in self.find_all(root, "class_declaration"):
+            # 1. Guards: No Inheritance, No Abstract
+            if self._has_extends(node) or self._is_abstract(node, src):
+                continue
+                
+            class_body = self._get_child(node, "class_body")
+            if not class_body:
+                continue
+
+            # 2. Extract Fields (and split static vs instance)
+            instance_fields = []
+            static_fields_texts = []
+            valid_fields = True
+
+            for child in class_body.children:
+                if child.type == "field_declaration":
+                    if self._is_static(child, src):
+                        static_fields_texts.append(self.text(src, child))
+                    else:
+                        # Must be private
+                        if not self._is_private(child, src):
+                            valid_fields = False
+                            break
+                        instance_fields.extend(self._extract_field_vars(child, src))
+            
+            if not valid_fields or not instance_fields:
+                continue
+
+            # 3. Extract Method logic
+            valid_methods = True
+            for child in class_body.children:
+                if child.type == "method_declaration":
+                    if not self._is_simple_accessor_or_override(child, src, [f[1] for f in instance_fields]):
+                        valid_methods = False
+                        break
+            
+            if not valid_methods:
+                continue
+
+            # 4. Constructor Migration
+            compact_constructors = []
+            valid_constructors = True
+            
+            for child in class_body.children:
+                if child.type == "constructor_declaration":
+                    validation_logic = self._extract_validation_logic(child, src, [f[1] for f in instance_fields])
+                    if validation_logic is False:
+                        valid_constructors = False
+                        break
+                    if validation_logic:
+                        compact_constructors.append(validation_logic)
+            
+            if not valid_constructors:
+                continue
+
+            # 4.5. Preserve Inner Declarations
+            nested_declarations = []
+            for child in class_body.children:
+                if child.type in ["class_declaration", "record_declaration", "interface_declaration", "enum_declaration"]:
+                    nested_declarations.append(self.text(src, child))
+
+            # 5. Build Record Header & Body
+            class_name = self._get_class_name(node, src)
+            
+            # Modifiers and Annotations
+            modifiers = self._get_preserved_modifiers(node, src)
+            
+            # Format Record Header
+            header_args = ", ".join(f"{ftype} {fname}" for ftype, fname in instance_fields)
+            if modifiers:
+                header = f"{modifiers} record {class_name}({header_args})"
+            else:
+                header = f"record {class_name}({header_args})"
+            
+            # Format Body
+            body_lines = []
+            
+            # Static fields
+            for sf in static_fields_texts:
+                body_lines.append(f"    {sf}")
+                
+            # Compact constructor
+            if compact_constructors:
+                body_lines.append(f"    public {class_name} {{")
+                for stmts in compact_constructors:
+                    for stmt in stmts:
+                        body_lines.append(f"        {stmt}")
+                body_lines.append(f"    }}")
+            
+            # Bridge accessors
+            for ftype, fname in instance_fields:
+                getter_name = f"get{fname[0].upper()}{fname[1:]}"
+                if ftype.lower() == "boolean":
+                    if fname.startswith("is"):
+                        getter_name = fname
+                    else:
+                        getter_name = f"is{fname[0].upper()}{fname[1:]}"
+                
+                body_lines.append(f"    public {ftype} {getter_name}() {{ return {fname}(); }}")
+                
+            # Re-insert nested declarations
+            for nested_decl in nested_declarations:
+                # Add a blank line and then the nested type blocks indented slightly
+                body_lines.append("")
+                for line in nested_decl.split("\n"):
+                    if line.strip():
+                        body_lines.append(f"    {line}")
+                    else:
+                        body_lines.append("")
+            
+            if body_lines:
+                body_text = " {\n" + "\n".join(body_lines) + "\n}"
+            else:
+                body_text = " {}"
+
+            new_class_def = f"{header}{body_text}"
+            
+            patches.append(self.patch(
+                node, new_class_def, self.name,
+                f"Verbose POJO {class_name} → Record",
+                src,
+            ))
+
+        return patches
+
+    def _has_extends(self, node):
+        for child in node.children:
+            if child.type == "superclass":
+                return True
+        return False
+
+    def _get_child(self, node, type_name):
+        for child in node.children:
+            if child.type == type_name:
+                return child
+        return None
+
+    def _is_abstract(self, node, src: bytes):
+        modifiers = self._get_child(node, "modifiers")
+        if not modifiers:
+            return False
+        return "abstract" in self.text(src, modifiers)
+
+    def _is_static(self, field_node, src: bytes):
+        modifiers = self._get_child(field_node, "modifiers")
+        if not modifiers:
+            return False
+        return "static" in self.text(src, modifiers)
+
+    def _is_private(self, field_node, src: bytes):
+        modifiers = self._get_child(field_node, "modifiers")
+        if not modifiers:
+            return False
+        return "private" in self.text(src, modifiers)
+        
+    def _get_class_name(self, node, src: bytes):
+        for child in node.children:
+            if child.type == "identifier":
+                return self.text(src, child)
+        return ""
+
+    def _get_preserved_modifiers(self, node, src: bytes):
+        modifiers_node = self._get_child(node, "modifiers")
+        if not modifiers_node:
+            return "public"
+            
+        preserved = []
+        for child in modifiers_node.children:
+            text = self.text(src, child)
+            if child.type == "marker_annotation" or child.type == "annotation":
+                anno_name = ""
+                name_node = self._get_child(child, "name")
+                if name_node:
+                    anno_name = self.text(src, name_node)
+                else:
+                    anno_name = text.lstrip("@").split("(")[0]
+                
+                if anno_name not in self._LOMBOK_ANNOTATIONS:
+                    preserved.append(text)
+            else:
+                preserved.append(text)
+                
+        if not preserved:
+            return ""
+        return " ".join(preserved)
+
+    def _extract_field_vars(self, field_node, src: bytes):
+        ftype = None
+        for child in field_node.children:
+            if child.type.endswith("type") or child.type == "type_identifier":
+                ftype = self.text(src, child)
+                break
+        
+        results = []
+        if ftype:
+            for child in field_node.children:
+                if child.type == "variable_declarator":
+                    fname = self.text(src, self._get_child(child, "identifier"))
+                    results.append((ftype, fname))
+                
+        return results
+
+    def _is_simple_accessor_or_override(self, method_node, src: bytes, field_names: List[str]):
+        name_node = self._get_child(method_node, "identifier")
+        if not name_node:
+            return False
+        mname = self.text(src, name_node)
+        
+        if mname in ["equals", "hashCode", "toString"]:
+            return True
+        
+        block = self._get_child(method_node, "block")
+        if not block:
+            return True # abstract?
+            
+        stmts = [c for c in block.children if c.type not in ["{", "}"]]
+        
+        if len(stmts) == 0:
+            return True
+        if len(stmts) > 1:
+            return False # complex logic
+            
+        stmt = stmts[0]
+        text = self.text(src, stmt).strip()
+        
+        if stmt.type == "return_statement":
+            return True
+            
+        if stmt.type == "expression_statement":
+            return "=" in text and "this." in text
+            
+        return False
+
+    def _extract_validation_logic(self, constructor_node, src: bytes, field_names: List[str]):
+        block = self._get_child(constructor_node, "constructor_body")
+        if not block:
+            return []
+            
+        stmts = [c for c in block.children if c.type not in ["{", "}"]]
+        
+        validation_stmts = []
+        for stmt in stmts:
+            text = self.text(src, stmt).strip()
+            
+            if stmt.type == "explicit_constructor_invocation":
+                continue
+                
+            if stmt.type == "expression_statement" and "=" in text and "this." in text:
+                continue
+                
+            validation_stmts.append(text)
+            
+        return validation_stmts
+
+
+# ==============================================================================
 # Import Rule — update/add/remove imports to match applied transformations
 # ==============================================================================
 
@@ -699,6 +966,7 @@ class JavaModernizer:
         R11_ArraysAsListToListOf,
         R12_TrimIsEmptyToIsBlank,
         R13_InstanceofPatternMatch,
+        R14_PojoToRecord,
     ]
 
     def __init__(self, repo_root: str, target_java: int = 17):
@@ -718,38 +986,41 @@ class JavaModernizer:
         return [r.name for r in self._rules]
 
     def transform(self, source_bytes: bytes, file_path: str = "") -> TransformResult:
-        parser = Parser(self.JAVA_LANG)
-        tree   = parser.parse(source_bytes)
-        root   = tree.root_node
+        current_source = source_bytes
+        all_applied_patches: List[Patch] = []
 
-        # Collect all patches from all rules
-        all_patches: List[Patch] = []
-        for rule in self._rules:
-            try:
-                patches = rule.find_patches(root, source_bytes)
-                all_patches.extend(patches)
-            except Exception as e:
-                pass  # rule failed silently — other rules still run
+        max_passes = 10
+        for _ in range(max_passes):
+            parser = Parser(self.JAVA_LANG)
+            tree   = parser.parse(current_source)
+            root   = tree.root_node
 
-        # Determine which new types were introduced so imports can be updated
-        introduced = self._introduced_types(all_patches)
+            # Collect all patches from all rules for the current state
+            pass_patches: List[Patch] = []
+            for rule in self._rules:
+                try:
+                    patches = rule.find_patches(root, current_source)
+                    pass_patches.extend(patches)
+                except Exception:
+                    pass  # rule failed silently
 
-        # Import patches (run on original tree, before other patches shift bytes)
-        import_patches = self._import_updater.find_patches(root, source_bytes, introduced)
-        all_patches.extend(import_patches)
+            # Determine which new types were introduced
+            introduced = self._introduced_types(pass_patches)
+            import_patches = self._import_updater.find_patches(root, current_source, introduced)
+            pass_patches.extend(import_patches)
 
-        # Deduplicate overlapping patches (first patch wins for each byte range)
-        deduplicated = self._dedup(all_patches)
+            # Deduplicate overlapping patches (first patch wins for each byte range)
+            deduplicated = self._dedup(pass_patches)
 
-        # Apply
-        if not deduplicated:
-            return TransformResult(transformed_source=source_bytes)
+            if not deduplicated:
+                break # Stable
 
-        transformed = apply_patches(source_bytes, deduplicated)
+            current_source = apply_patches(current_source, deduplicated)
+            all_applied_patches.extend(deduplicated)
 
         return TransformResult(
-            transformed_source = transformed,
-            changes_applied    = deduplicated,
+            transformed_source = current_source,
+            changes_applied    = all_applied_patches,
         )
 
     # --------------------------------------------------
@@ -786,3 +1057,267 @@ class JavaModernizer:
             # else: overlapping — skip (first rule wins)
 
         return result
+
+
+# ==============================================================================
+# StreamPatternDetector — AST-based detection of streamable loop patterns
+# ==============================================================================
+
+class StreamPatternDetector:
+    """
+    Uses tree-sitter to detect imperative loop patterns that should be
+    converted to Java Stream pipelines. Returns ENGINE DIRECTIVE comments
+    to inject into the source before LLM processing.
+
+    Detected patterns:
+      - List Accumulation: List<T> result = new ArrayList<>(); + loop with .add()
+      - Primitive Reduction: int sum = 0; + loop with +=
+    """
+
+    def __init__(self):
+        self.JAVA_LANG = Language(tree_sitter_java.language())
+
+    def detect(self, source_bytes: bytes) -> list[str]:
+        """
+        Analyze source for streamable loop patterns.
+        Returns list of ENGINE DIRECTIVE comment strings to inject at the top.
+        """
+        parser = Parser(self.JAVA_LANG)
+        tree = parser.parse(source_bytes)
+        root = tree.root_node
+
+        directives: list[str] = []
+
+        for method in self._find_all(root, "method_declaration"):
+            block = self._get_child(method, "block")
+            if not block:
+                continue
+
+            method_name = ""
+            for c in method.children:
+                if c.type == "identifier":
+                    method_name = self._text(source_bytes, c)
+                    break
+
+            stmts = [c for c in block.children if c.is_named]
+
+            for i, stmt in enumerate(stmts):
+                if stmt.type != "local_variable_declaration":
+                    continue
+
+                decl_text = self._text(source_bytes, stmt)
+
+                # --- List Accumulation Pattern ---
+                is_list_accum = ("new ArrayList" in decl_text or
+                                 "new LinkedList" in decl_text)
+
+                # --- Primitive Reduction Pattern ---
+                is_prim_accum = bool(re.match(
+                    r'\s*(int|long|double|float)\s+\w+\s*=\s*0\s*;', decl_text
+                ))
+
+                if not is_list_accum and not is_prim_accum:
+                    continue
+
+                # Check if the next statement is a loop
+                if i + 1 >= len(stmts):
+                    continue
+
+                next_stmt = stmts[i + 1]
+                if next_stmt.type not in ("for_statement", "enhanced_for_statement"):
+                    continue
+
+                loop_text = self._text(source_bytes, next_stmt)
+
+                # Guard: skip if loop mutates external state (System.out, logger, etc.)
+                if self._has_side_effects(loop_text):
+                    continue
+
+                if is_list_accum and ".add(" in loop_text:
+                    directives.append(
+                        f"// [ENGINE DIRECTIVE: Method '{method_name}' contains a "
+                        f"List accumulation loop (variable initialized with new ArrayList, "
+                        f"populated via .add() inside a loop). "
+                        f"MANDATORY: Convert the entire accumulator+loop+return pattern "
+                        f"into a single .stream().filter().map().toList() pipeline. "
+                        f"Eliminate the accumulator variable and the for-loop entirely. "
+                        f"Use Objects::nonNull for null filters. "
+                        f"Use .isBlank() instead of .trim().isEmpty().]"
+                    )
+
+                if is_prim_accum and "+=" in loop_text:
+                    directives.append(
+                        f"// [ENGINE DIRECTIVE: Method '{method_name}' contains a "
+                        f"primitive reduction loop (int/double initialized to 0, "
+                        f"accumulated via += inside a loop). "
+                        f"MANDATORY: Convert the entire accumulator+loop+return pattern "
+                        f"into a single .stream().filter().mapToInt()/mapToDouble().sum() pipeline. "
+                        f"Eliminate the accumulator variable and the for-loop entirely. "
+                        f"Use Objects::nonNull for null filters.]"
+                    )
+
+        return directives
+
+    def _find_all(self, node, type_name: str) -> list:
+        results = []
+        if node.type == type_name:
+            results.append(node)
+        for child in node.children:
+            results.extend(self._find_all(child, type_name))
+        return results
+
+    def _get_child(self, node, type_name: str):
+        for child in node.children:
+            if child.type == type_name:
+                return child
+        return None
+
+    def _text(self, src: bytes, node) -> str:
+        return src[node.start_byte:node.end_byte].decode("utf-8", errors="replace")
+
+    def _has_side_effects(self, loop_text: str) -> bool:
+        """Guard: skip stream conversion if the loop has external side effects."""
+        side_effect_markers = [
+            "System.out", "System.err", "logger.", "log.",
+            ".set(", ".put(", ".remove(",
+            ".write(", ".print(", ".println(",
+        ]
+        for marker in side_effect_markers:
+            if marker in loop_text:
+                return True
+        return False
+
+
+# ==============================================================================
+# NullCheckPyramidDetector — AST-based detection of nested null-check patterns
+# ==============================================================================
+
+class NullCheckPyramidDetector:
+    """
+    Uses tree-sitter to detect deeply nested null-check pyramids (the 'Arrow
+    Anti-Pattern') that should be converted to java.util.Optional chains.
+
+    Detection: If a method contains 3+ levels of nested if-statements where
+    the conditions are strictly null-checks (variable != null), tag for
+    Optional refactoring.
+    """
+
+    MIN_NESTING_DEPTH = 3
+
+    def __init__(self):
+        self.JAVA_LANG = Language(tree_sitter_java.language())
+
+    def detect(self, source_bytes: bytes) -> list[str]:
+        """
+        Analyze source for null-check pyramid patterns.
+        Returns list of ENGINE DIRECTIVE comment strings to inject.
+        """
+        parser = Parser(self.JAVA_LANG)
+        tree = parser.parse(source_bytes)
+        root = tree.root_node
+
+        directives: list[str] = []
+
+        for method in self._find_all(root, "method_declaration"):
+            block = self._get_child(method, "block")
+            if not block:
+                continue
+
+            method_name = ""
+            for c in method.children:
+                if c.type == "identifier":
+                    method_name = self._text(source_bytes, c)
+                    break
+
+            # Walk the method body looking for nested null-check if-statements
+            depth = self._measure_null_check_depth(block, source_bytes)
+
+            if depth >= self.MIN_NESTING_DEPTH:
+                directives.append(
+                    f"// [ENGINE DIRECTIVE: Method '{method_name}' contains a "
+                    f"deeply nested null-check pyramid ({depth} levels deep). "
+                    f"MANDATORY: Refactor using java.util.Optional. "
+                    f"Pattern: Root object -> Optional.ofNullable(), "
+                    f"intermediate null-checks -> .map(), "
+                    f"string/content conditions -> .filter(t -> !t.isBlank()), "
+                    f"final fallback -> .orElse(). "
+                    f"Collapse the entire nested if-chain into a single return statement. "
+                    f"Use method references (e.g. Class::getMethod) where possible. "
+                    f"Add 'import java.util.Optional;' if not already present.]"
+                )
+
+        return directives
+
+    def _measure_null_check_depth(self, node, src: bytes) -> int:
+        """
+        Recursively measure the maximum depth of nested if-statements
+        whose conditions are null-checks (var != null).
+        """
+        max_depth = 0
+
+        for child in node.children:
+            if child.type == "if_statement":
+                # Check if the condition is a null-check
+                condition = self._get_child(child, "condition")
+                if condition is None:
+                    # tree-sitter may embed condition as parenthesized_expression
+                    condition = self._get_child(child, "parenthesized_expression")
+
+                if condition and self._is_null_check(condition, src):
+                    # Find the consequence block (the then-branch)
+                    consequence = self._get_consequence_block(child)
+                    if consequence:
+                        inner_depth = self._measure_null_check_depth(consequence, src)
+                        max_depth = max(max_depth, 1 + inner_depth)
+                    else:
+                        max_depth = max(max_depth, 1)
+
+        return max_depth
+
+    def _is_null_check(self, condition_node, src: bytes) -> bool:
+        """Check if a condition node represents a null-check (x != null)."""
+        text = self._text(src, condition_node).strip()
+        # Remove outer parens
+        while text.startswith("(") and text.endswith(")"):
+            text = text[1:-1].strip()
+
+        # Simple pattern: var != null
+        if "!= null" in text:
+            return True
+        # Combined: var != null && something
+        if "!= null" in text.split("&&")[0] if "&&" in text else False:
+            return True
+
+        # Check child nodes for binary_expression with != null
+        for child in self._find_all(condition_node, "binary_expression"):
+            child_text = self._text(src, child)
+            if "!= null" in child_text:
+                return True
+
+        return False
+
+    def _get_consequence_block(self, if_node):
+        """Get the 'then' block of an if-statement."""
+        # In tree-sitter Java, if_statement children are:
+        # "if" parenthesized_expression block [else_clause]
+        for child in if_node.children:
+            if child.type == "block":
+                return child
+        return None
+
+    def _find_all(self, node, type_name: str) -> list:
+        results = []
+        if node.type == type_name:
+            results.append(node)
+        for child in node.children:
+            results.extend(self._find_all(child, type_name))
+        return results
+
+    def _get_child(self, node, type_name: str):
+        for child in node.children:
+            if child.type == type_name:
+                return child
+        return None
+
+    def _text(self, src: bytes, node) -> str:
+        return src[node.start_byte:node.end_byte].decode("utf-8", errors="replace")

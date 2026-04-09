@@ -1,5 +1,5 @@
 """
-phase2_runner.py — Phase 2 bootstrap (fully offline, Ollama only)
+phase2_runner.py — Phase 2 bootstrap (Gemma 4 API)
 ===========================================================================
 
 Steps executed:
@@ -8,7 +8,7 @@ Steps executed:
   2.3  Build module documents
   2.4  Build system documents
   2.5  Convert to LlamaIndex Documents
-  2.6  Build / load vector index   (Ollama embed + Ollama LLM, chunked)
+  2.6  Build / load vector index   (Gemma 4 LLM + local embeddings)
   2.7  Build hybrid retriever + context assembler
   2.8  Build query engine
 """
@@ -39,9 +39,8 @@ class Phase2Runner:
         self,
         phase1_output_dir: str  = "phase1_output",
         storage_dir:       str  = "phase2_storage",
-        llm_model:         str  = "qwen3:4b",      # "qwen2.5-coder:3b" is smaller and faster, but less capable
+        llm_model:         str  = "gemma-4-31b-it",
         embed_model:       str  = "nomic-embed-text",
-        ollama_base_url:   str  = "http://localhost:11434",
         request_timeout:   float = 120.0,
         force_rebuild:     bool  = False,
         expansion_depth:   int   = 1,
@@ -51,7 +50,6 @@ class Phase2Runner:
         self.storage_dir     = storage_dir
         self.llm_model       = llm_model
         self.embed_model     = embed_model
-        self.ollama_base_url = ollama_base_url
         self.request_timeout = request_timeout
         self.force_rebuild   = force_rebuild
         self.expansion_depth = expansion_depth
@@ -67,7 +65,7 @@ class Phase2Runner:
     def run(self) -> QueryEngine:
         print("\n" + "=" * 60)
         print("  PHASE 2 — ARCHITECTURAL RAG ENGINE  (offline)")
-        print(f"  LLM: Ollama/{self.llm_model}")
+        print(f"  LLM: Gemma 4 / {self.llm_model}")
         print(f"  Embed: {self.embed_model}")
         print("=" * 60)
 
@@ -97,12 +95,11 @@ class Phase2Runner:
         all_docs  = converter.convert_all()
 
         # STEP 2.6 — Vector index (offline)
-        print(f"\n[Step 2.6] Vector index  →  {self.storage_dir}/")
+        print(f"\n[Step 2.6] Vector index  ->  {self.storage_dir}/")
         index_builder = VectorIndexBuilder(
             storage_dir     = self.storage_dir,
             llm_model       = self.llm_model,
             embed_model     = self.embed_model,
-            ollama_base_url = self.ollama_base_url,
             request_timeout = self.request_timeout,
         )
         if self.force_rebuild:

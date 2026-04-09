@@ -56,6 +56,8 @@ class Module(BaseModel):
     name:            str
     file_path:       str
     language:        Language
+    package_name:    Optional[str]       = None
+    is_smelly:       bool                = False
     dependencies:    List[str]           = Field(default_factory=list)
     procedures:      List[str]           = Field(default_factory=list)
     data_structures: List[str]           = Field(default_factory=list)

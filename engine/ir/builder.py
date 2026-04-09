@@ -19,26 +19,39 @@ class IRBuilder:
     def _process_java(self, java_data: List[Dict]):
         for file_data in java_data:
             file_path = file_data["file_path"]
+            package   = file_data.get("package")
             imports   = file_data.get("imports", [])
+            classes   = file_data.get("classes", [])
+            is_smelly = file_data.get("is_smelly", False)
 
-            for cls in file_data.get("classes", []):
+            if not classes:
+                # Absolute last resort fallback
+                base_name = file_path.split("/")[-1].split("\\")[-1].replace(".java", "")
+                module_id = self._generate_id(file_path + "_fallback")
+                self.project_ir.modules.append(Module(
+                    module_id    = module_id,
+                    name         = base_name,
+                    file_path    = file_path,
+                    language     = Language.JAVA,
+                    package_name = package,
+                    is_smelly    = True, # No classes defined means it's definitely smelly
+                ))
+                self._add_dependencies(module_id, imports)
+
+            for cls in classes:
                 module_id = self._generate_id(file_path + cls["class_name"])
 
                 self.project_ir.modules.append(Module(
-                    module_id = module_id,
-                    name      = cls["class_name"],
-                    file_path = file_path,
-                    language  = Language.JAVA,
+                    module_id    = module_id,
+                    name         = cls["class_name"],
+                    file_path    = file_path,
+                    language     = Language.JAVA,
+                    package_name = package,
+                    is_smelly    = is_smelly,
                 ))
+                self._add_dependencies(module_id, imports)
 
-                for imp in imports:
-                    imported_class = imp.split(".")[-1]
-                    self.project_ir.dependencies.append(Dependency(
-                        source_module_id = module_id,
-                        target_module_id = imported_class,
-                        dependency_type  = DependencyType.IMPORT,
-                    ))
-
+                # Process fields and methods...
                 for field in cls.get("fields", []):
                     ds_id = self._generate_id(module_id + field["name"])
                     self.project_ir.data_structures.append(DataStructure(
@@ -64,6 +77,15 @@ class IRBuilder:
                             caller_procedure_id = proc_id,
                             callee_procedure_id = call,
                         ))
+
+    def _add_dependencies(self, module_id: str, imports: List[str]):
+        for imp in imports:
+            # We store the full import string; resolver will handle wildcard expanding or FQDN matching
+            self.project_ir.dependencies.append(Dependency(
+                source_module_id = module_id,
+                target_module_id = imp,
+                dependency_type  = DependencyType.IMPORT,
+            ))
 
     def _generate_id(self, seed: str) -> str:
         return str(uuid5(NAMESPACE_DNS, seed))

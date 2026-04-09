@@ -1,0 +1,34 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+ENV/
+
+# IDEs
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Project Specific - Outputs
+phase1_output*/
+phase3_output*/
+_knowledge_base.json
+_status.json
+AutoRunner.java
+AutoRunner.class
+
+# Project Specific - Data
+uploaded_repo/
+*.log
+
+# Build
+build/
+dist/
+*.spec
+
+# OS
+.DS_Store
+Thumbs.db

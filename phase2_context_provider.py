@@ -11,7 +11,7 @@ phase2_context_provider.py
 
 Provides rich architectural context for a given Java file using
 
-Phase 2's graph + document builder components — NO Ollama/LLM required.
+Phase 2's graph + document builder components — NO LLM required.
 
 This is purely deterministic: it reads Phase 1 JSON output and builds
 
@@ -75,7 +75,7 @@ class Phase2ContextProvider:
 
 
 
-    No vector index. No Ollama. Pure graph traversal + document building.
+    No vector index. No LLM. Pure graph traversal + document building.
 
     """
 
@@ -85,7 +85,7 @@ class Phase2ContextProvider:
 
     # ModuleDocumentBuilder produces ~600–900 chars per module.
 
-    # 3000 chars covers ~4 modules comfortably at qwen2.5's context window.
+    # 3000 chars covers ~4 modules comfortably within the LLM's context window.
 
     MAX_CONTEXT_CHARS = 3_000
 

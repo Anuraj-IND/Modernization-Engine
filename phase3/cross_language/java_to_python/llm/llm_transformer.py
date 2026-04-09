@@ -4,7 +4,7 @@ llm_transformer.py  (cross_language / java_to_python)
 
 Pipeline per file:
   1. build_python_skeleton()     — deterministic from Phase 1 IR (no LLM)
-  2. call_ollama()               — LLM fills method BODIES ONLY
+  2. call_gemma()                — LLM fills method BODIES ONLY
   3. clean_llm_output()          — strip think blocks / fences (NO html-strip munch)
   4. revert_renamed_methods()    — camelCase guard
   5. post_process()              — labeled loops, java imports, etc.
@@ -20,10 +20,10 @@ later in the text. It is COMPLETELY REMOVED. Only <think> blocks are stripped.
 import re
 import ast
 import json
-import urllib.request
-import urllib.error
 from pathlib import Path
 from typing import Optional
+
+from google import genai
 
 try:
     from python_postprocessor import post_process as _post_process
@@ -35,8 +35,9 @@ except ImportError:
     except ImportError:
         _HAS_POSTPROCESSOR = False
 
-OLLAMA_URL    = "http://localhost:11434/api/generate"
-DEFAULT_MODEL = "qwen2.5-coder:14b"
+GEMMA_API_KEY  = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+_genai_client  = genai.Client(api_key=GEMMA_API_KEY)
+DEFAULT_MODEL  = "gemma-4-31b-it"
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -193,10 +194,10 @@ def build_body_prompt(
 
 
 # ─────────────────────────────────────────────────────────────────────────────
-# OLLAMA CALL
+# GEMMA CALL
 # ─────────────────────────────────────────────────────────────────────────────
 
-def call_ollama(prompt: str, model: str = DEFAULT_MODEL) -> str:
+def call_gemma(prompt: str, model: str = DEFAULT_MODEL) -> str:
     system_rules = (
         "You are an expert Python Software Engineer. "
         "Translate legacy Java to Python 3.12+. "
@@ -207,41 +208,20 @@ def call_ollama(prompt: str, model: str = DEFAULT_MODEL) -> str:
         "Enum.name is a property — write .name not .name()."
     )
 
-    payload = json.dumps({
-        "model": model,
-        "system": system_rules,
-        "prompt": prompt,
-        "stream": True,
-        "options": {
-            "num_predict": -1,
-            "num_ctx": 32768,
-            "temperature": 0.1,
-            "top_p": 0.9,
-        },
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        OLLAMA_URL, data=payload,
-        headers={"Content-Type": "application/json"}, method="POST",
-    )
+    full_prompt = f"{system_rules}\n\n{prompt}"
     try:
         full_response = []
-        with urllib.request.urlopen(req, timeout=3600) as resp:
-            for line in resp:
-                if line:
-                    chunk = json.loads(line.decode("utf-8"))
-                    if "response" in chunk:
-                        tok = chunk["response"]
-                        full_response.append(tok)
-                        print(tok, end="", flush=True)
+        for chunk in _genai_client.models.generate_content_stream(
+            model=model,
+            contents=full_prompt,
+        ):
+            if chunk.text:
+                full_response.append(chunk.text)
+                print(chunk.text, end="", flush=True)
         print()
         return "".join(full_response).strip()
-    except urllib.error.URLError as e:
-        raise RuntimeError(f"Ollama connection failed: {e}")
-    except TimeoutError as e:
-        raise RuntimeError(f"Ollama timed out: {e}")
     except Exception as e:
-        raise RuntimeError(f"Unexpected Ollama error: {e}")
+        raise RuntimeError(f"Gemma API failed: {e}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -397,7 +377,7 @@ class LLMTransformer:
 
         for attempt in range(1, 3):
             try:
-                raw = call_ollama(prompt, self.model)
+                raw = call_gemma(prompt, self.model)
             except RuntimeError as e:
                 return None, str(e)
 
@@ -448,7 +428,7 @@ class LLMTransformer:
 
         for attempt in range(1, 3):
             try:
-                raw = call_ollama(prompt, self.model)
+                raw = call_gemma(prompt, self.model)
             except RuntimeError as e:
                 return None, str(e)
 
