@@ -25,7 +25,7 @@ from .java_to_python_rules import get_rules
 
 MAX_CHARS        = 32_768
 RULE_RESERVE     =  5_000
-SEMANTIC_RESERVE =  3_000   # Phase 2 context budget (NEW)
+SEMANTIC_RESERVE =  3_000   # Phase 2 context budget (default)
 FILE_RESERVE     = 20_000
 DEP_BUDGET       = MAX_CHARS - RULE_RESERVE - SEMANTIC_RESERVE - FILE_RESERVE
 # DEP_BUDGET = 4,768  (was 7,768 before — still plenty for interface stubs)
@@ -34,11 +34,31 @@ DEP_BUDGET       = MAX_CHARS - RULE_RESERVE - SEMANTIC_RESERVE - FILE_RESERVE
 METHODS_PER_CHUNK = 10
 
 
+def get_dynamic_semantic_reserve(node_id: str, G) -> int:
+    """
+    Graph-aware context sizing: leaf nodes need less context, root/mid nodes need more.
+    Uses networkx graph degree metrics.
+    """
+    try:
+        out_degree = G.out_degree(node_id)  # files this depends ON
+        in_degree  = G.in_degree(node_id)   # files that depend ON this
+
+        if out_degree == 0:
+            return 1000   # true leaf — minimal context needed
+        elif in_degree == 0:
+            return 2000   # root node — moderate context
+        else:
+            return 3000   # mid-graph node — full context
+    except Exception:
+        return SEMANTIC_RESERVE  # fallback to default
+
+
 def assemble_prompt(
     current_file_path: Path,
     current_source: str,
     dep_stubs: str,
     semantic_context: str = "",   # NEW: Phase 2 architectural context
+    file_tree: str = "",          # NEW: Directory structure for import resolution
 ) -> str:
     """
     Build the full prompt string for Java → Python translation.
@@ -50,8 +70,8 @@ def assemble_prompt(
     dep_stubs         : Python interface stubs of already-translated dependencies.
     semantic_context  : Rich architectural context from Phase 2 (optional).
                         Includes module summaries, dependency graph, cycle warnings.
-
-    Raises ValueError if current_source exceeds FILE_RESERVE.
+    file_tree         : Text representation of the project directory structure.
+                        Used to generate correct relative imports.
     """
     rules = get_rules()
 
@@ -76,6 +96,17 @@ def assemble_prompt(
 
     # ── Block 1: Rules ────────────────────────────────────────────────
     parts.append(rules.strip())
+
+    # ── Block 1.5: File tree for import resolution — NEW ──────────────
+    if file_tree and file_tree.strip():
+        parts.append(
+            "## Project File Tree (for import resolution)\n"
+            "The directory structure below shows where all files live relative to each other.\n"
+            "When writing imports, USE THIS TREE to determine the correct path.\n"
+            "Example: if Main.py is in `com/pyboss/` and Order.py is in `com/pyboss/domain/`,\n"
+            "write: `from .domain.Order import Order`\n\n"
+            + file_tree.strip()
+        )
 
     # ── Block 2: Architectural context (Phase 2) — NEW ────────────────
     if semantic_context and semantic_context.strip():

@@ -2,10 +2,20 @@
 llm_transformer.py  (same_language)
 """
 
+import os
 import re
-import json
+import sys
+import io
+
+from dotenv import load_dotenv
+load_dotenv()
 
 from google import genai
+
+# Force UTF-8 encoding for stdout/stderr on Windows
+if sys.platform == "win32":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 try:
     import tree_sitter_java
@@ -16,9 +26,23 @@ except Exception as e:
     _TS_AVAILABLE = False
     print(f"[WARNING] tree-sitter-java not available — syntax validation disabled. ({e})")
 
-GEMMA_API_KEY  = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+GEMMA_API_KEY  = os.environ.get("GEMMA_API_KEY", "")
 _genai_client  = genai.Client(api_key=GEMMA_API_KEY)
 DEFAULT_MODEL  = "gemma-4-31b-it"
+
+# Gemma fallback chain for Java-to-Java
+GEMMA_FALLBACKS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+
+
+# ── Multi-Model Tiering (Free Tier) ──────────────────────────────────────────
+
+def pick_model(java_source: str, file_id: str = "") -> str:
+    """
+    Select the best model for a given Java source file.
+    All files use gemma-4-31b-it (code-specialized, 30 RPM).
+    gemma-4-26b-a4b-it used as fallback for 500/503.
+    """
+    return "gemma-4-31b-it"
 
 def call_gemma(prompt: str, model: str = DEFAULT_MODEL) -> str:
     system_rules = (
@@ -40,7 +64,11 @@ def call_gemma(prompt: str, model: str = DEFAULT_MODEL) -> str:
         ):
             if chunk.text:
                 full_response.append(chunk.text)
-                print(chunk.text, end="", flush=True)
+                try:
+                    print(chunk.text, end="", flush=True)
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    safe_text = chunk.text.encode("ascii", errors="replace").decode("ascii")
+                    print(safe_text, end="", flush=True)
         print()
         return "".join(full_response).strip()
     except Exception as e:
@@ -100,7 +128,10 @@ class LLMTransformer:
             try:
                 raw = call_gemma(prompt, self.model)
             except RuntimeError as e:
-                return None, str(e)
+                err_str = str(e)
+                if "503" in err_str or "429" in err_str:
+                    return None, err_str
+                return None, err_str
 
             source = clean_llm_output(raw)
 

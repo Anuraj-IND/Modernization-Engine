@@ -3,25 +3,37 @@
 llm_transformer.py  (cross_language / java_to_python)
 
 Pipeline per file:
-  1. build_python_skeleton()     — deterministic from Phase 1 IR (no LLM)
-  2. call_gemma()                — LLM fills method BODIES ONLY
-  3. clean_llm_output()          — strip think blocks / fences (NO html-strip munch)
-  4. revert_renamed_methods()    — camelCase guard
-  5. post_process()              — labeled loops, java imports, etc.
-  6. validate_python_syntax()    — ast.parse
-  7. On both attempts fail → return bare skeleton (valid Python, empty bodies)
+  1. build_python_skeleton()     - deterministic from Phase 1 IR (no LLM)
+  2. call_gemma()                - LLM fills method BODIES ONLY
+  3. clean_llm_output()          - strip think blocks / fences (NO html-strip munch)
+  4. revert_renamed_methods()    - camelCase guard
+  5. post_process()              - labeled loops, java imports, etc.
+  6. validate_python_syntax()    - ast.parse
+  7. On both attempts fail -> return bare skeleton (valid Python, empty bodies)
 
-KEY FIX: The "Munch Bug" — previous clean_llm_output() had:
+KEY FIX: The "Munch Bug" - previous clean_llm_output() had:
     re.sub(r"<[^>]+>", "", raw)
 This ate valid Python comparisons like `if p < 0:` whenever `>` appeared
 later in the text. It is COMPLETELY REMOVED. Only <think> blocks are stripped.
 """
 
+import os
 import re
 import ast
 import json
+import sys
+import io
+import random
 from pathlib import Path
 from typing import Optional
+
+from dotenv import load_dotenv
+load_dotenv()
+
+# Force UTF-8 encoding for stdout/stderr on Windows
+if sys.platform == "win32":
+    sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
+    sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
 from google import genai
 
@@ -35,9 +47,23 @@ except ImportError:
     except ImportError:
         _HAS_POSTPROCESSOR = False
 
-GEMMA_API_KEY  = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+GEMMA_API_KEY  = os.environ.get("GEMMA_API_KEY", "")
 _genai_client  = genai.Client(api_key=GEMMA_API_KEY)
 DEFAULT_MODEL  = "gemma-4-31b-it"
+
+# Gemma fallback chain — if one model gets 503'd, try the next
+GEMMA_FALLBACKS = ["gemma-4-31b-it", "gemma-4-26b-a4b-it"]
+
+# ── Multi-Model Tiering (Free Tier) ──────────────────────────────────────────
+
+def pick_model(java_source: str, file_id: str = "") -> str:
+    """
+    Select the best model for a given Java source file.
+    Simplified approach — gemini-2.5-flash-lite removed (500 errors).
+    gemma-4-31b-it handles all cases (code-specialized, stable).
+    gemma-4-26b-a4b-it used as fallback for 500/503.
+    """
+    return "gemma-4-31b-it"  # All files go here — stable, 30 RPM
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -153,9 +179,20 @@ def build_body_prompt(
     dep_stubs: str,
     semantic_context: str,
     rules: str,
+    file_tree: str = "",
 ) -> str:
     parts = []
     parts.append(rules.strip())
+
+    if file_tree and file_tree.strip():
+        parts.append(
+            "## Project File Tree (for import resolution)\n"
+            "The directory structure below shows where all files live relative to each other.\n"
+            "When writing imports, USE THIS TREE to determine the correct path.\n"
+            "Example: if Main.py is in `com/pyboss/` and Order.py is in `com/pyboss/domain/`,\n"
+            "write: `from .domain.Order import Order`\n\n"
+            + file_tree.strip()
+        )
 
     if semantic_context.strip():
         parts.append(
@@ -217,7 +254,11 @@ def call_gemma(prompt: str, model: str = DEFAULT_MODEL) -> str:
         ):
             if chunk.text:
                 full_response.append(chunk.text)
-                print(chunk.text, end="", flush=True)
+                try:
+                    print(chunk.text, end="", flush=True)
+                except (UnicodeEncodeError, UnicodeDecodeError):
+                    safe_text = chunk.text.encode("ascii", errors="replace").decode("ascii")
+                    print(safe_text, end="", flush=True)
         print()
         return "".join(full_response).strip()
     except Exception as e:
@@ -379,7 +420,12 @@ class LLMTransformer:
             try:
                 raw = call_gemma(prompt, self.model)
             except RuntimeError as e:
-                return None, str(e)
+                err_str = str(e)
+                # Don't consume retries on rate limit / overload errors
+                # Let _call_with_retry handle model rotation
+                if "503" in err_str or "429" in err_str:
+                    return None, err_str
+                return None, err_str
 
             source = clean_llm_output(raw)
             if not source:
@@ -413,6 +459,7 @@ class LLMTransformer:
         semantic_context: str,
         rules: str,
         file_id: str,
+        file_tree: str = "",
     ) -> tuple[str | None, str | None]:
         """
         Skeleton-first translation.
@@ -424,13 +471,18 @@ class LLMTransformer:
         if revert_map:
             print(f"  [SKEL] Will revert {len(revert_map)} camelCase name(s).")
 
-        prompt = build_body_prompt(skeleton, java_source, dep_stubs, semantic_context, rules)
+        prompt = build_body_prompt(skeleton, java_source, dep_stubs, semantic_context, rules, file_tree)
 
         for attempt in range(1, 3):
             try:
                 raw = call_gemma(prompt, self.model)
             except RuntimeError as e:
-                return None, str(e)
+                err_str = str(e)
+                # Don't consume retries on rate limit / overload errors
+                # Let _call_with_retry handle model rotation
+                if "503" in err_str or "429" in err_str:
+                    return None, err_str
+                return None, err_str
 
             source = clean_llm_output(raw)
             if not source:

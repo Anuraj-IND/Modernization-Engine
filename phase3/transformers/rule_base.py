@@ -27,7 +27,7 @@ class Patch:
     end_byte:    int
     replacement: bytes
     rule:        str   # rule name for reporting
-    description: str   # human-readable summary e.g. "StringBuffer → StringBuilder"
+    description: str   # human-readable summary e.g. "StringBuffer -> StringBuilder"
     line:        int   # 1-based source line for reporting
 
 

@@ -1,6 +1,6 @@
 """
 prompt_assembler.py  (same_language)
-Assembles the final prompt for the LLM — Java → Java 21/25.
+Assembles the final prompt for the LLM -- Java -> Java 21/25.
 
 Fixes applied:
   - Added explicit rule: discontinued/removed APIs MUST be replaced
@@ -18,31 +18,73 @@ FILE_RESERVE = 48_000   # Room for giant legacy files (approx 1,500 - 2,000 line
 DEP_BUDGET   = MAX_CHARS - RULE_RESERVE - FILE_RESERVE
 
 
+def get_dynamic_dep_budget(node_id: str, G) -> int:
+    """
+    Graph-aware dependency budget: leaf nodes need less dep context, root/mid need more.
+    """
+    try:
+        out_degree = G.out_degree(node_id)  # files this depends ON
+        in_degree  = G.in_degree(node_id)   # files that depend ON this
+
+        if out_degree == 0:
+            return 2000   # true leaf — minimal dep context needed
+        elif in_degree == 0:
+            return 4000   # root node — moderate dep context
+        else:
+            return 8000   # mid-graph node — full dep context
+    except Exception:
+        return DEP_BUDGET  # fallback to default
+
+
 DISCONTINUED_API_RULE = """
 ## Mandatory Pre-Processing Rule (apply BEFORE all other rules)
 
 ### Discontinued and Removed APIs
 Java removes APIs across versions. If this file uses ANY of the following,
-you MUST replace them — this overrides the "do not change business logic" rule
+you MUST replace them -- this overrides the "do not change business logic" rule
 because the code cannot compile at all without these changes:
 
 - `sun.misc.BASE64Encoder` / `sun.misc.BASE64Decoder`
-    → Replace with `java.util.Base64`
+    -> Replace with `java.util.Base64`
 - `java.applet.Applet` (removed Java 17)
-    → Remove the extends clause; convert to a plain class
+    -> Remove the extends clause; convert to a plain class
 - `javax.xml.bind.*` / `jakarta.xml.bind.*` (removed Java 11)
-    → Replace JAXBException with Exception or RuntimeException;
+    -> Replace JAXBException with Exception or RuntimeException;
       remove the import
 - `java.security.SecurityManager` / `System.setSecurityManager()`
-    → Remove the call entirely (no replacement; security model changed)
+    -> Remove the call entirely (no replacement; security model changed)
 - `new URL(String)` constructor (deprecated Java 20, throws in 21)
-    → Replace with `URI.create(...).toURL()` and add `import java.net.URI`
+    -> Replace with `URI.create(...).toURL()` and add `import java.net.URI`
 - `new Integer(x)` / `new Long(x)` / `new Double(x)` etc. (deprecated)
-    → Replace with `Integer.valueOf(x)` / `Long.valueOf(x)` etc.
+    -> Replace with `Integer.valueOf(x)` / `Long.valueOf(x)` etc.
 - `Thread.suspend()` / `Thread.resume()` / `Thread.stop()` (removed)
-    → Remove the call and add a comment: // Thread.suspend() removed — use interruption instead
+    -> Remove the call and add a comment: // Thread.suspend() removed -- use interruption instead
 - Any other class/method marked @Deprecated(forRemoval=true)
-    → Apply the recommended replacement stated in its Javadoc
+    -> Apply the recommended replacement stated in its Javadoc
+
+### External Database Driver Portability
+If the code references external JDBC drivers, refactor to use H2 in-memory database:
+
+- `com.mysql.cj.jdbc.Driver` or MySQL URLs (`jdbc:mysql://...`)
+    -> Replace with `org.h2.Driver` and URL `jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1`
+- `org.postgresql.Driver` or PostgreSQL URLs (`jdbc:postgresql://...`)
+    -> Replace with `org.h2.Driver` and URL `jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1`
+- `oracle.jdbc.*` or Oracle URLs
+    -> Replace with `org.h2.Driver` and URL `jdbc:h2:mem:testdb;DB_CLOSE_DELAY=-1`
+- Remove `Class.forName("...")` driver registration calls -- JDBC 4.0 auto-registers
+
+### Concurrency Modernization (Java 21)
+Modernize legacy concurrency patterns:
+
+- `synchronized` methods/blocks -> Use `java.util.concurrent.locks.ReentrantLock`
+    with `lock()` / `unlock()` in try-finally
+- `ExecutorService` with fixed thread pools -> Use `Executors.newVirtualThreadPerTaskExecutor()`
+- `wait()` / `notify()` / `notifyAll()` -> Use `ReentrantLock.newCondition()` with
+    `await()` / `signal()` / `signalAll()`
+- `Vector` / `Hashtable` / `StringBuffer` (legacy synchronized)
+    -> Replace with `ArrayList` / `HashMap` / `StringBuilder`
+- `new Thread(runnable).start()` for short-lived tasks
+    -> Use virtual threads: `Thread.startVirtualThread(runnable)`
 
 When removing a discontinued API import, also remove it from the import list.
 When adding a replacement API import, add it to the import list.
@@ -271,7 +313,7 @@ def chunk_java_file(source: str, max_chunk_chars: int = FILE_RESERVE) -> list[st
 
 def merge_java_chunks(chunks_output: list[str]) -> str:
     """
-    Merge LLM outputs from multiple Java→Java chunk transformations into
+    Merge LLM outputs from multiple Java->Java chunk transformations into
     one valid Java file.
 
     Strategy:
@@ -325,7 +367,7 @@ def _find_fields_end(lines: list[str], start: int) -> int:
             i += 1
             continue
 
-        # Annotations attached to a method/constructor → treat as method start
+        # Annotations attached to a method/constructor -> treat as method start
         if stripped.startswith('@') and i + 1 < len(lines):
             next_stripped = lines[i + 1].strip()
             if re.search(r'\b(public|protected|private|static|final|abstract|synchronized|native|default)\b', next_stripped) \

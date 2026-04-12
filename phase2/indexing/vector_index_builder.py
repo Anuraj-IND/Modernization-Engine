@@ -16,6 +16,9 @@ import itertools
 from pathlib import Path
 from typing import List, Optional
 
+from dotenv import load_dotenv
+load_dotenv()
+
 from llama_index.core import (
     VectorStoreIndex,
     StorageContext,
@@ -32,7 +35,7 @@ from llama_index.core.llms import CustomLLM, CompletionResponse, LLMMetadata
 from llama_index.core.embeddings import BaseEmbedding
 from google import genai
 
-GEMMA_API_KEY = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+GEMMA_API_KEY = os.environ.get("GEMMA_API_KEY", "")
 _genai_client = genai.Client(api_key=GEMMA_API_KEY)
 
 

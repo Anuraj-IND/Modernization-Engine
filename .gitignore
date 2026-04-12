@@ -6,6 +6,9 @@ __pycache__/
 venv/
 ENV/
 
+# Environment secrets
+.env
+
 # IDEs
 .vscode/
 .idea/

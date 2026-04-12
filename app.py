@@ -16,6 +16,9 @@ from collections import deque
 from pathlib import Path
 from typing import Optional
 
+from dotenv import load_dotenv
+load_dotenv()
+
 from google import genai
 
 import uvicorn
@@ -44,7 +47,7 @@ FIXED_DIRS = {
     "phase3": PROJECT_ROOT / "phase3_output",
 }
 
-GEMMA_API_KEY = "AIzaSyAgMkxYAl8jKEK2IWohdR8uuWlg-U4ifiE"
+GEMMA_API_KEY = os.environ.get("GEMMA_API_KEY", "")
 _genai_client = genai.Client(api_key=GEMMA_API_KEY)
 
 state: dict = {
@@ -525,6 +528,17 @@ async def query(req: QueryRequest):
             "context_type": "file" if has_files else "whole_repo"}
 
 
+def _get_console_context(limit: int = 30) -> str:
+    """Extracts the last N lines from the global log buffer to provide context for build failures."""
+    logs = list(state.get("log_buffer", []))
+    if not logs:
+        return ""
+    
+    last_logs = logs[-limit:]
+    formatted = "\n".join(last_logs)
+    return f"## CURRENT CONSOLE LOGS (Last Build/Transform Output)\n```text\n{formatted}\n```"
+
+
 async def _smart_gemma_query(req: QueryRequest, p1: Path) -> str:
     model  = state.get("gemma_model", "gemma-4-31b-it")
     
@@ -537,7 +551,13 @@ async def _smart_gemma_query(req: QueryRequest, p1: Path) -> str:
         parts.append(f"## PROJECT ARCHITECTURE MAP\n{ir_overview}")
         budget -= len(ir_overview)
 
-    # 2. Add Phase 2 Document Embeddings
+    # 2. Add Recent Console Logs (Critical for fixing build errors)
+    console_logs = _get_console_context(35)
+    if console_logs:
+        parts.append(console_logs)
+        budget -= len(console_logs)
+
+    # 3. Add Phase 2 Document Embeddings
     p2_context = _read_phase2_docs(p1, req.question, budget // 3)
     if p2_context:
         parts.append(p2_context)

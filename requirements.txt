@@ -3,3 +3,4 @@ tree-sitter
 tree-sitter-java
 networkx>=3.0
 google-genai
+python-dotenv

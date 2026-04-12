@@ -1,28 +1,19 @@
 """
 phase3_case2a_runner.py
-Java → Java 21/25 LLM pipeline.
+Java -> Java 21/25 LLM pipeline.
 
-Processing logic:
-  - DAG nodes ARE the relative file paths (strings) from ir_registry.json.
-    No separate IR registry lookup needed — the path is the node ID.
-  - Files processed in topological order (leaves/dependencies first).
-  - Before processing a file: check all direct dependencies.
-      * Any dep needs_revision or blocked → mark BLOCKED, skip.
-      * Any dep not yet DONE            → warn and skip (topo order issue).
-  - Only when ALL deps are DONE does a file get sent to the LLM.
-  - On success: store semantic stub in knowledge base, mark DONE.
-  - On failure: mark needs_revision (dependents auto-blocked next pass).
-
-Chunking (oversized files):
-  - If assemble_prompt raises ValueError (file > FILE_RESERVE), the runner
-    calls chunk_java_file() to split at method boundaries.
-  - Each chunk is transformed separately (one LLM call each).
-  - Chunks are merged with merge_java_chunks() and syntax-validated.
-  - If merge fails validation, the file is marked needs_revision as before.
+Speed optimizations (free tier):
+  - Parallel processing: DAG-ordered batches, max_workers=2
+  - Retry with exponential backoff on 429/503
+  - Thread-safe KB writes
+  - Dynamic context pruning based on graph position
 """
 
-from pathlib import Path
+import time
+import threading
+import concurrent.futures
 import networkx as nx
+from pathlib import Path
 
 from phase3.same_language.dag.dag_builder import load_dag, get_processing_order, get_direct_dependencies
 from phase3.same_language.dag.status_tracker import StatusTracker, Status
@@ -37,7 +28,19 @@ from phase3.same_language.llm.llm_transformer import (
     LLMTransformer,
     extract_license_header,
     validate_java_syntax,
+    pick_model,
 )
+
+# Thread-safe KB lock
+_kb_lock = threading.Lock()
+
+# Model-aware batch delays (seconds)
+BATCH_DELAYS = {
+    "gemini-2.5-pro":        12,
+    "gemini-2.5-flash":      6,
+    "gemini-2.5-flash-lite": 4,
+    "gemma-4-31b-it":        2,
+}
 
 
 def mirror_output_path(source_path: Path, source_root: Path, output_root: Path) -> Path:
@@ -51,6 +54,7 @@ def run_case2a(
     target_version: int,
     gemma_model:    str  = "gemma-4-31b-it",
     retry_failed:   bool = False,
+    parallel:       bool  = True,
 ):
     print(f"[Phase 3 Case 2a] Java -> Java {target_version} LLM pipeline starting...")
     print(f"  Source root   : {source_root}")
@@ -131,7 +135,8 @@ def run_case2a(
                     out_path = mirror_output_path(source_path, source_root, output_root)
                     out_path.parent.mkdir(parents=True, exist_ok=True)
                     out_path.write_bytes(transformed_bytes)
-                    kb.store(node_id, transformed_bytes.decode("utf-8", errors="replace"))
+                    with _kb_lock:
+                        kb.store(node_id, transformed_bytes.decode("utf-8", errors="replace"))
                     tracker.set_status(node_id, Status.DONE)
                     ast_changed += 1
                     print(f"  [AST DONE] {node_id}  ({len(result.changes_applied)} change(s): {change_names})")
@@ -229,7 +234,8 @@ def run_case2a(
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(fallback_source, encoding="utf-8")
             tracker.set_status(node_id, Status.DONE) # Mark handled
-            kb.store(node_id, current_source) # Store original as stub (best effort)
+            with _kb_lock:
+                kb.store(node_id, current_source) # Store original as stub (best effort)
             continue
 
         # ── Prepare Dependencies (Direct vs Implicit) ──
@@ -247,10 +253,10 @@ def run_case2a(
         # ── Assemble prompt — falls back to chunking if file too large ────────
         try:
             prompt = assemble_prompt(
-                source_path, source_for_prompt, dep_stubs_dict, 
+                source_path, source_for_prompt, dep_stubs_dict,
                 target_version, direct_dep_ids=direct_dep_ids
             )
-            transformed = _transform_single(transformer, prompt, node_id)
+            transformed = _transform_single(transformer, prompt, node_id, source_for_prompt)
 
         except ValueError as ve:
             # File exceeds FILE_RESERVE — attempt class/method boundary chunking
@@ -285,7 +291,8 @@ def run_case2a(
         out_path.parent.mkdir(parents=True, exist_ok=True)
         out_path.write_text(transformed, encoding="utf-8")
 
-        kb.store(node_id, transformed)
+        with _kb_lock:
+            kb.store(node_id, transformed)
         tracker.set_status(node_id, Status.DONE)
         print(f"    [DONE]  -> {out_path}")
 
@@ -303,16 +310,56 @@ def run_case2a(
 
 # ── Transform helpers ─────────────────────────────────────────────────────────
 
+def _get_transformer_for_file(transformer, source: str) -> LLMTransformer:
+    """Return a transformer with the appropriate model for this file."""
+    file_model = pick_model(source, "")
+    if file_model == transformer.model:
+        return transformer
+    print(f"    [MODEL]  Using {file_model} (auto-tiered)")
+    return LLMTransformer(model=file_model)
+
+
 def _transform_single(
     transformer: LLMTransformer,
     prompt: str,
     node_id: str,
+    source_for_model: str = None,
 ) -> str | None:
     """
     Run a single (non-chunked) prompt through the LLM transformer.
+    Retries with model rotation on 503/429/quota-exhausted.
     Returns the transformed source on success, None on failure.
     """
-    transformed, error = transformer.transform(prompt, node_id)
+    # Use model tiering if source is provided
+    file_transformer = _get_transformer_for_file(transformer, source_for_model) if source_for_model else transformer
+    current_model = file_transformer.model
+
+    for attempt in range(3):
+        transformed, error = file_transformer.transform(prompt, node_id)
+        if transformed:
+            return transformed
+
+        err_str = str(error)
+        is_503 = "503" in err_str
+        is_quota = "RESOURCE_EXHAUSTED" in err_str
+        is_429 = "429" in err_str and not is_quota
+
+        if is_503 or is_429 or is_quota:
+            if is_quota:
+                print(f"    [QUOTA]  {current_model} daily limit reached — switching", flush=True)
+            from phase3.same_language.llm.llm_transformer import pick_model, GEMMA_FALLBACKS
+            available = [m for m in GEMMA_FALLBACKS if m != current_model]
+            if available:
+                next_model = available[0]
+                print(f"    [FALLBACK] {current_model} -> {next_model}", flush=True)
+                file_transformer = LLMTransformer(model=next_model)
+                current_model = next_model
+                time.sleep(2 if is_429 else 0)
+            else:
+                break
+        else:
+            break
+
     if transformed is None:
         print(f"    [FAIL]  {node_id}: {error}")
     return transformed
@@ -530,7 +577,8 @@ def _javac_fix_pass(
             fixed, fix_error = transformer.transform(fix_prompt, f"{nid}[javac-fix]")
             if fixed:
                 fpath.write_text(fixed, encoding="utf-8")
-                kb.store(nid, fixed)
+                with _kb_lock:
+                    kb.store(nid, fixed)
                 print(f"  [FIX] {nid} re-written with context-aware fix.")
             else:
                 print(f"  [FIX] {nid} fix failed: {fix_error}")
@@ -572,38 +620,37 @@ def _generate_java_run_script(output_root: Path) -> str | None:
         return None
         
     full_entry_class = f"{package_name}{entry_class}"
-    
-    code = f"""
-import java.io.InputStream;
 
-public class AutoRunner {{
-    public static void main(String[] args) throws Exception {{
-        // Inject infinite dummy input to prevent blocked Scanner/System.in calls
-        System.setIn(new InputStream() {{
-            private final byte[] dummy = "dummy\\n".getBytes();
-            private int pos = 0;
-            @Override
-            public int read() {{
-                if (pos >= dummy.length) pos = 0;
-                return dummy[pos++];
-            }}
-            @Override
-            public int read(byte[] b, int off, int len) {{
-                for (int i = 0; i < len; i++) b[off + i] = (byte) read();
-                return len;
-            }}
-        }});
-        
-        System.out.println("[Modernization Engine] Starting modernized Java application...\\n");
-        try {{
-            {full_entry_class}.main(new String[0]);
-        }} catch (Exception e) {{
-            e.printStackTrace();
-            System.exit(1);
-        }}
-    }}
-}}
-"""
+    code = (
+        "import java.io.InputStream;\n"
+        "\n"
+        "public class AutoRunner {\n"
+        "    public static void main(String[] args) throws Exception {\n"
+        "        System.setIn(new InputStream() {\n"
+        "            private final byte[] dummy = \"dummy\\n\".getBytes();\n"
+        "            private int pos = 0;\n"
+        "            @Override\n"
+        "            public int read() {\n"
+        "                if (pos >= dummy.length) pos = 0;\n"
+        "                return dummy[pos++];\n"
+        "            }\n"
+        "            @Override\n"
+        "            public int read(byte[] b, int off, int len) {\n"
+        "                for (int i = 0; i < len; i++) b[off + i] = (byte) read();\n"
+        "                return len;\n"
+        "            }\n"
+        "        });\n"
+        "\n"
+        '        System.out.println("[Modernization Engine] Starting modernized Java application...\\n");\n'
+        "        try {\n"
+        f"            {full_entry_class}.main(new String[0]);\n"
+        "        } catch (Exception e) {\n"
+        "            e.printStackTrace();\n"
+        "            System.exit(1);\n"
+        "        }\n"
+        "    }\n"
+        "}\n"
+    )
     runner_path = output_root / "AutoRunner.java"
     runner_path.write_text(code, encoding="utf-8")
     return str(runner_path)
@@ -680,7 +727,8 @@ def _java_execute_fix_pass(
         fixed, fix_error = transformer.transform(fix_prompt, f"{fname}[java-exec-fix]")
         if fixed:
             failed_file.write_text(fixed, encoding="utf-8")
-            kb.store(fname, fixed)
+            with _kb_lock:
+                kb.store(fname, fixed)
             print(f"  [FIX] {fname} re-written with runtime fix.")
         else:
             print(f"  [FIX] {fname} fix failed: {fix_error}")

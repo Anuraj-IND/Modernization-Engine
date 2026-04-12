@@ -22,17 +22,59 @@ Return ONLY the translated Python source. No explanation. No markdown fences.
        from .ModuleName import ClassName
    Do not import the class defined in the same file.
 
-4. Circular import protection.
-   If two project classes reference each other:
-       - Add:
-            from __future__ import annotations
-            from typing import TYPE_CHECKING
-       - Wrap cross-imports in:
-            if TYPE_CHECKING:
-                from .OtherClass import OtherClass
-       - Use string type hints:
-            def setPartner(self, p: "OtherClass") -> None:
-   Never create unconditional circular imports.
+4. CRITICAL: Differentiate Inheritance Imports vs Type Hint Imports.
+   This is the MOST IMPORTANT rule. Violating it causes NameError at runtime.
+
+   Python handles these TWO cases COMPLETELY differently:
+
+   ### Rule 4a: Inheritance — MUST be Runtime Imports (The Base Class Rule)
+   If a class INHERITS from another class (extends, implements), the parent class
+   MUST be imported at the TOP LEVEL, OUTSIDE of `if TYPE_CHECKING:` blocks.
+   Python MUST be able to resolve the base class at class-definition time.
+
+   BAD (causes NameError at runtime):
+       if TYPE_CHECKING:
+           from .UIFactory import UIFactory
+       class MacFactory(UIFactory):   # NameError: UIFactory not defined
+
+   GOOD (correct runtime import):
+       from .UIFactory import UIFactory   # OUTSIDE TYPE_CHECKING — needed for inheritance
+       class MacFactory(UIFactory):       # Works — UIFactory is available
+
+   This applies to ANY class declaration that has a parent:
+   - `class Child(Parent):`           → Parent must be runtime import
+   - `class Processor(ABC):`           → ABC must be runtime import
+   - `class Service(BaseService):`     → BaseService must be runtime import
+   - Java `extends` or `implements`    → Python inheritance → runtime import
+
+   ### Rule 4b: Type Hints ONLY — Use TYPE_CHECKING Blocks (The Circular Import Rule)
+   If a class is ONLY referenced as a TYPE ANNOTATION (parameter type, return type,
+   variable annotation) and NOT used in a class declaration line, put it INSIDE
+   `if TYPE_CHECKING:` to prevent circular import crashes:
+
+       from __future__ import annotations
+       from typing import TYPE_CHECKING
+       if TYPE_CHECKING:
+           from .Order import Order       # Only used as type hint — safe from circular imports
+       class Checkout:
+           def process(self, order: Order) -> None:  # Type hint — resolved lazily by PEP 563
+               pass
+
+   ### Rule 4c: Mixed Use — Split the Import
+   If a class is BOTH inherited AND used as a type hint elsewhere:
+   - Import it at the TOP LEVEL for inheritance (Rule 4a)
+   - Use string quotes for additional type hints where circular imports are a concern:
+       from .Button import Button          # Runtime import — Button is a base class
+       class Widget(Button):               # Inheritance — needs Button at runtime
+           def createSibling(self) -> "Button":  # String hint — avoids circular resolution
+               ...
+
+   ### Rule 4d: Always Include Future Annotations
+   At the TOP of every file, ALWAYS add:
+       from __future__ import annotations
+   This enables PEP 563 deferred evaluation of annotations. Type hints in function
+   signatures become strings automatically — NOT evaluated at runtime — so forward
+   references won't crash even if the referenced class isn't imported at that point.
 
 5. Never import the class defined in the same file.
 
@@ -53,6 +95,189 @@ Return ONLY the translated Python source. No explanation. No markdown fences.
 10. Output must be valid, executable Python 3.11+ code.
     It must not raise NameError, ImportError, or AttributeError
     due to translation mistakes.
+
+## PYTHONIC ARCHITECTURE MANDATE — These are absolute structural rules.
+
+### 1. POJOs / DTOs / Beans → Python @dataclass (DESTROY Boilerplate)
+If a Java class is a POJO, DTO, Bean, or has primarily getters/setters:
+- Replace the ENTIRE class with `@dataclass` from `dataclasses import dataclass`.
+- Every Java field becomes a dataclass field with type annotation.
+- DO NOT generate `get_` or `set_` methods. Python uses direct property access.
+- Example:
+  Java: `public int getAmount() { return amount; }`
+  Python: Access as `instance.amount` — NO getter method.
+- If a Java class uses the Builder pattern (nested Builder class, `.build()` method):
+  DESTROY the Builder entirely. Use the `@dataclass` with keyword arguments:
+  Java: `Order.Builder().id("1").amount(100).build()`
+  Python: `Order(id="1", amount=100)`
+
+### 2. Java Interfaces → Python ABC (Abstract Base Classes)
+A Java `interface` must become a Python class inheriting from `abc.ABC`:
+```python
+from abc import ABC, abstractmethod
+
+class PaymentProcessor(ABC):
+    @abstractmethod
+    def process(self, amount: float) -> bool:
+        ...
+```
+- Every interface method becomes an `@abstractmethod` with `...` body.
+- A Java class that `implements` an interface should inherit from the ABC.
+
+### 3. Entry Point — `public static void main` → Module-Level `def main()` (Static Main Extraction)
+Java's `public static void main(String[] args)` is a STATIC method — it has NO instance.
+In Python, it MUST become a module-level function, NOT an instance method.
+
+#### Rule 3a: Extract `main` from its enclosing class
+When you see `public static void main`:
+- Remove it from the class ENTIRELY.
+- Create a standalone `def main(args=None):` at the BOTTOM of the file (after the class).
+- Do NOT keep `main` inside the class as `def main(self, args)`.
+- Do NOT make it a `@staticmethod` inside the class.
+- Do NOT pass `None` to the constructor just to call `main` — this is a hack that will crash.
+
+#### Rule 3b: Add the entry point block
+At the BOTTOM of the file, after ALL class definitions:
+```python
+def main(args=None):
+    # body from Java public static void main
+    ...
+
+if __name__ == "__main__":
+    import sys
+    main(sys.argv[1:])
+```
+
+CRITICAL: Inside `def main(args=None):` you may use `args` because it is the function parameter.
+But in the `if __name__ == "__main__":` block, `args` DOES NOT EXIST. NEVER reference it there.
+The `if __name__` block must ALWAYS be exactly: `main(sys.argv[1:])`
+
+#### Rule 3c: BAD examples (NEVER do these)
+BAD — main trapped as instance method:
+```python
+class App:
+    def __init__(self, factory):
+        self._factory = factory
+    def main(self, args):   # WRONG — main is NOT an instance method
+        ...
+```
+
+BAD — App(None) hack:
+```python
+if __name__ == "__main__":
+    app = App(None)          # WRONG — passing None just to instantiate
+    app.main(sys.argv[1:])   # Will crash when self._factory is used
+```
+
+BAD — @staticmethod:
+```python
+class App:
+    @staticmethod
+    def main(args):          # WRONG — main should be module-level
+        ...
+```
+
+#### Rule 3d: GOOD example (DO this)
+```python
+class App:
+    def __init__(self, factory: Any):
+        self._factory = factory
+    def run(self):
+        ...
+
+# main extracted to module level — accessible for import
+def main(args=None):
+    _args = sys.argv[1:] if args is None else args
+    factory = SomeFactory()
+    app = App(factory)
+    app.run()
+
+if __name__ == "__main__":
+    import sys
+    main(sys.argv[1:])  # NEVER use args here — it doesn't exist
+```
+
+### 4. Cross-File Imports — Directory Awareness
+You are given the file tree structure. Use it to generate CORRECT relative imports.
+- If `Main.py` is in `com/pyboss/` and `Order.py` is in `com/pyboss/domain/`:
+  Write: `from .domain.Order import Order`  (NOT `from .Order import Order`)
+- Count the directory levels. Each `.` in the import goes one level deeper.
+- Use `from .subpackage.module import ClassName` for same-package imports.
+- Use `from ..sibling_package.module import ClassName` to go up one level.
+- NEVER generate imports that would cause `ModuleNotFoundError` — verify the path exists in the file tree.
+
+### 5. Destroy Java Design Patterns — Replace with Python Equivalents
+- **Builder Pattern** → `@dataclass` with keyword args (see rule 1).
+- **Factory Pattern** → Module-level function, no factory class needed.
+- **Singleton Pattern** → Module-level instance or `__new__` override.
+- **Strategy Pattern** → Pass functions directly (Python has first-class functions).
+- **Observer Pattern** → Use callbacks or `queue.Queue`.
+- **Chain of Responsibility** → List of callable objects.
+- **Decorator Pattern** → Python's `@decorator` syntax.
+
+### 6. Property Access — NO Getters/Setters
+Java: `order.getAmount()`, `order.setStatus("PAID")`
+Python: `order.amount`, `order.status = "PAID"`
+- If a translated class has `def getAmount(self): return self._amount`, DELETE it.
+- Use `@property` decorator ONLY if computed logic is needed.
+- Apply this at CALL SITES too: `o.amount` NOT `o.getAmount()`.
+
+### 7. Framework Abandonment & Logic Extraction (The "Dead Code" Rule)
+When translating Java code, you must actively identify and strip away deprecated GUI
+and lifecycle frameworks. Assume the target environment is a modern, headless Python
+backend, microservice, or CLI — NOT a desktop application.
+
+#### Rule 7a: Identify Dead Frameworks
+Trigger this rule immediately if you encounter imports or usages of:
+- `java.applet.*` — Applet, JApplet, init(), start(), stop(), destroy()
+- `java.awt.*` — Graphics, Color, Event, MouseListener, KeyListener, repaint(), paint()
+- `javax.swing.*` — JFrame, JPanel, JButton, JLabel, JTable, JOptionPane, etc.
+
+#### Rule 7b: The "Strip and Salvage" Protocol
+When dead frameworks are detected:
+- **DESTROY UI METHODS:** Do NOT translate UI lifecycle methods. Delete them entirely:
+  - `paint(Graphics g)`, `repaint()`, `update(Graphics g)` — drawing/rendering
+  - `init()`, `start()`, `stop()`, `destroy()` — applet lifecycle
+  - `mouseClicked()`, `mousePressed()`, `mouseReleased()`, `mouseEntered()`, `mouseExited()`
+  - `keyPressed()`, `keyReleased()`, `keyTyped()`
+  - `actionPerformed(ActionEvent e)` — if purely UI-bound
+  - `windowClosing()`, `windowOpened()`, etc.
+- **NO GUI REPLACEMENTS:** Do NOT import Python GUI libraries (tkinter, PyQt, etc.).
+  The target is a headless backend.
+- **SALVAGE THE LOGIC:** Extract core business logic, calculations, state management,
+  and data processing into a clean Python Service, Controller, or Manager class.
+
+#### Rule 7c: Class Renaming
+If a class name implies a UI role, rename it to reflect its business role:
+- `[Name]Applet` → `[Name]Service`
+- `[Name]Frame` → `[Name]Controller`
+- `[Name]Panel` → `[Name]Manager`
+- `[Name]Window` → `[Name]Service`
+- `[Name]Dialog` → `[Name]Handler`
+
+#### Rule 7d: Pure UI Files
+If a Java file is 100% UI-bound with NO business logic (e.g., a custom MouseListener,
+ButtonFactory with no calculations, or a visual-only panel):
+- Output an empty file with this single comment:
+  `# [MODERNIZATION ENGINE]: File omitted. Pure UI class removed during backend extraction.`
+
+#### Rule 7e: Modernize Inputs & Initialization
+- If the legacy code uses `applet.getParameter("SYMBOL")`, convert to:
+  - Python `__init__` arguments
+  - `os.getenv("SYMBOL")` for environment variables
+  - A configuration dictionary parameter
+- Move logic from Java `init()` or `start()` into Python `__init__()` or a `run()` method.
+- If the Java class `extends Applet` or `extends JFrame`, remove the inheritance entirely.
+  The Python class should be a plain class with no GUI parent.
+
+#### Rule 7f: Remove GUI-Only Imports
+Remove ALL of these imports from the Python output:
+- `from java.applet import *`, `from java.awt import *`, `from javax.swing import *`
+- Any Python GUI imports: `import tkinter`, `from PyQt5 import *`, `import wx`
+- Remove references to Graphics objects, Color, Event, MouseEvent, KeyEvent
+
+**Goal:** Your output must be a clean, headless Python module that performs the
+underlying calculations without ANY concept of a "screen," "mouse," or "applet lifecycle."
 
 ## CRITICAL: Python Has No Labeled Loops — This Is A Syntax Error
 
@@ -324,6 +549,17 @@ with _lock:
 - `System.setSecurityManager()` → remove entirely
 - `System.getSecurityManager()` → remove entirely
 
+### Getter/Setter pattern — MUST be replaced with property access
+NEVER write getter/setter method calls in Python output:
+- `obj.getProperty()`   → `obj.property`
+- `obj.getPropertyName()` → `obj.property_name`
+- `obj.setX(value)`     → `obj.x = value`
+- `obj.getAmount()`     → `obj.amount`
+- `obj.getStatus()`     → `obj.status`
+- `obj.getId()`         → `obj.id`
+This applies to ALL `getSomething()` / `setSomething()` patterns.
+Python uses DIRECT ATTRIBUTE ACCESS, not methods.
+
 ### Java imports that must never appear
 Never emit any of these in Python output:
 - `from java.*` — no such Python package
@@ -333,6 +569,40 @@ Never emit any of these in Python output:
 - `from .Hashtable import Hashtable` — Hashtable is not a Python module
 - `DriverManager.getConnection()` → `sqlite3.connect()` wrapped in `with`
 - `BufferedReader(FileInputStream(...))` → `open(..., 'r')`
+
+### Dead GUI Frameworks — DESTROY, Do Not Translate
+NEVER translate or preserve these deprecated UI methods — DELETE them entirely:
+- `paint(self, g)`, `repaint()`, `update(self, g)` — Java drawing/rendering
+- `init()`, `start()`, `stop()`, `destroy()` — applet lifecycle (NOT Python __init__)
+- `mouseClicked()`, `mousePressed()`, `mouseReleased()` — event listeners
+- `keyPressed()`, `keyReleased()`, `keyTyped()` — keyboard listeners
+- `actionPerformed(self, e)` — if purely UI-bound (no business logic)
+
+NEVER emit these imports or patterns in Python output:
+- `extends Applet`, `extends JFrame`, `extends JPanel` — remove inheritance
+- `g.drawString()`, `g.setColor()`, `Graphics` — no Python equivalent
+- `import tkinter`, `from PyQt5 import *`, `import wx` — headless backend target
+
+### TYPE_CHECKING misuse — WRONG SEMANTICS
+NEVER put a base class / parent class inside `if TYPE_CHECKING:` if it's used in inheritance:
+- `if TYPE_CHECKING: from .Base import Base` followed by `class Child(Base):` → NameError
+- `TYPE_CHECKING` is False at runtime — the import is SKIPPED
+- Base classes MUST be imported at the TOP LEVEL, unconditionally
+- Only put imports inside TYPE_CHECKING if they are used SOLELY as type annotations
+
+### Static Main Extraction — NEVER trap `main` inside a class
+NEVER translate Java `public static void main` as any of these:
+- `def main(self, args)` inside a class → WRONG, main is NOT an instance method
+- `@staticmethod\ndef main(args)` inside a class → WRONG, main should be module-level
+- `app = App(None); app.main(sys.argv[1:])` hack → WRONG, None will crash when used
+Java's `main` has NO `this` reference — it is static. In Python it becomes
+a module-level `def main(args=None):` OUTSIDE all classes.
+
+### if __name__ Block — NEVER Reference Undefined `args`
+In the `if __name__ == "__main__":` block, the variable `args` DOES NOT EXIST.
+- BAD: `main(sys.argv[1:] if args is None else args)` → NameError: name 'args' is not defined
+- GOOD: `main(sys.argv[1:])` — direct call, no ternary, no args reference
+Inside `def main(args=None):` the parameter `args` IS valid — use it freely there.
 
 ### Labeled loops — SYNTAX ERROR IN PYTHON
 NEVER write these — they cause SyntaxError:
@@ -347,6 +617,84 @@ NEVER write `++i` or `--i` — Python has no increment operators.
 Always use `i += 1` or `i -= 1` explicitly.
 """
 
+# Java ExecutorService to Python equivalents
+EXECUTOR_SERVICE_RULES = """
+### Java ExecutorService -> Python equivalents
+- `Executors.newFixedThreadPool(n)` -> `concurrent.futures.ThreadPoolExecutor(max_workers=n)`
+- `Executors.newCachedThreadPool()` -> `concurrent.futures.ThreadPoolExecutor()`
+- `Executors.newVirtualThreadPerTaskExecutor()` (Java 21) -> `concurrent.futures.ThreadPoolExecutor()`
+    (Python has no virtual threads -- use regular thread pool)
+- `executor.submit(task).get()` -> `future.result()` or `executor.submit(task).result()`
+- `executor.shutdown()` -> `executor.shutdown(wait=True)`
+- `executor.awaitTermination(timeout, unit)` -> `executor.shutdown(wait=True)` with timeout
+"""
+
+# Rule 8: Static method handling
+STATIC_METHOD_RULES = """
+### Rule 8: Static to @staticmethod Mapping (CRITICAL — DO NOT SKIP)
+
+**This is the most commonly violated rule. Read carefully.**
+
+Every Java `static` method MUST become a Python `@staticmethod`. This applies to ALL classes, ALL methods, ALL files. No exceptions.
+
+**1. Decorator Requirement (MANDATORY):**
+Every Java `static` method MUST have the @staticmethod decorator in Python.
+Place it DIRECTLY above the method definition — one line above, nothing between.
+
+    @staticmethod
+    def my_method(arg1, arg2):
+
+**2. NO self Parameter (MANDATORY):**
+Static methods MUST NOT have a `self` parameter. The signature should start
+directly with the first real argument. This applies to EVERY static method:
+
+    Java:  public static boolean isNull(String s)
+    Python:
+        @staticmethod
+        def isNull(s: Any) -> bool:
+
+    Java:  public static Date parse(String d)
+    Python:
+        @staticmethod
+        def parse(d: str) -> datetime:
+
+    Java:  public static boolean isValid(String s)
+    Python:
+        @staticmethod
+        def isValid(s: Any) -> bool:
+
+**3. Static-to-Static Internal Calls:**
+If a static method calls another static method within the same class,
+use `ClassName.method_name()` -- NOT `self.method_name()`:
+
+    class StringUtils:
+        @staticmethod
+        def isNull(text: Any) -> bool:
+            return text is None
+
+        @staticmethod
+        def capitalize(text: Any) -> str:
+            if StringUtils.isNull(text):  # NOT self.isNull(text)
+                return text
+            return text.capitalize()
+
+**4. Mixed Classes (static + instance methods):**
+If a Java class has BOTH static and instance methods, keep them separate.
+Instance methods use `self`, static methods use `@staticmethod`.
+
+**5. Static Fields:**
+Java `private static` fields become class-level attributes in Python
+(defined at class scope, NOT in __init__):
+
+    class Config:
+        _cache: dict = {}  # class-level, shared across instances
+
+**6. Utility Class Detection:**
+If a Java class consists ONLY of static methods (no instance methods, no instance fields),
+EVERY single method in that class MUST be @staticmethod with NO self parameter.
+Common utility classes: DateUtils, StringUtils, MathUtils, ValidationUtils, FileUtils, ConfigUtils.
+"""
+
 
 def get_rules() -> str:
-    return FORBIDDEN_JAVA_IN_PYTHON + "\n\n---\n\n" + JAVA_TO_PYTHON_RULES
+    return FORBIDDEN_JAVA_IN_PYTHON + "\n\n---\n\n" + JAVA_TO_PYTHON_RULES + "\n\n" + EXECUTOR_SERVICE_RULES + "\n\n" + STATIC_METHOD_RULES
