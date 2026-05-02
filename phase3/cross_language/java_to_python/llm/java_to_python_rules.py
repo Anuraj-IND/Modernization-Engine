@@ -695,6 +695,81 @@ EVERY single method in that class MUST be @staticmethod with NO self parameter.
 Common utility classes: DateUtils, StringUtils, MathUtils, ValidationUtils, FileUtils, ConfigUtils.
 """
 
+# Rule 9: Framework Abandonment — Servlet/Web to FastAPI
+FRAMEWORK_ABANDONMENT_RULES = """
+### Rule 9: Framework Abandonment (Servlet/Web -> FastAPI) — CRITICAL
+
+**If the Java file uses javax.servlet.*, jakarta.servlet.*, HttpServlet, Filter, or ServletContext:**
+You MUST abandon the Servlet architecture entirely. DO NOT translate it 1:1.
+
+#### What to REMOVE:
+- `extends HttpServlet` → Remove entirely
+- `extends BaseServlet` → Remove entirely
+- `implements Filter` → Remove entirely
+- `doGet(HttpServletRequest, HttpServletResponse)` → Remove
+- `doPost(HttpServletRequest, HttpServletResponse)` → Remove
+- `doPut`, `doDelete`, `doHead`, `doOptions`, `doTrace` → Remove
+- `chain.doFilter(request, response)` → Remove
+- `request.getParameter("x")` → Replace with FastAPI parameter
+- `response.getWriter().write(...)` → Replace with return dict
+- `request.getHeader("X-Auth-Token")` → Replace with `Header()` dependency
+- `request.getSession()` → Replace with session management
+- `ServletContext`, `ServletConfig` → Remove (FastAPI handles this)
+- `@WebServlet("/path")` → Replace with `@app.get("/path")` or `@app.post("/path")`
+
+#### What to BUILD INSTEAD (FastAPI):
+```python
+from fastapi import FastAPI, Header, Query, Body, HTTPException, Depends
+from typing import Any
+
+app = FastAPI()  # or reuse existing app instance
+
+# Authentication Filter -> Middleware/Dependency
+async def verify_auth(x_auth_token: str = Header(None)):
+    if x_auth_token != "SECRET_LEGACY_KEY":
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+# Servlet doGet -> GET endpoint
+@app.get("/users")
+def get_user(id: str = Query(None)):
+    if not id:
+        raise HTTPException(status_code=400, detail="Missing ID")
+    return {"id": id, "name": "Legacy User"}
+
+# Servlet doPost -> POST endpoint
+@app.post("/users", status_code=201)
+def create_user(data: dict = Body(...)):
+    return {"status": "created", "data": data}
+
+# Protected endpoint with auth
+@app.get("/admin", dependencies=[Depends(verify_auth)])
+def admin_endpoint():
+    return {"status": "admin access granted"}
+```
+
+#### URL Path Mapping:
+- `@WebServlet("/users")` with `doGet` → `@app.get("/users")`
+- `@WebServlet("/users")` with `doPost` → `@app.post("/users")`
+- `filterConfig.getInitParameter("path")` → extract path from annotation
+
+#### Filter Chain -> Middleware:
+- Java Filter `doFilter` -> FastAPI `@app.middleware("http")` or dependency
+- `chain.doFilter(request, response)` -> `return call_next(request)`
+
+#### Consolidation Rule:
+If multiple Servlet classes exist, consolidate them into a SINGLE FastAPI app file.
+Do NOT create one Python file per Servlet class.
+
+#### Import Rules:
+- NEVER import `javax.servlet.*`, `jakarta.servlet.*`, `http.HttpServlet`, etc.
+- ALWAYS import `from fastapi import FastAPI, Header, Query, Body, HTTPException, Depends`
+- Add `from typing import Any, Optional` if needed
+
+#### Output File:
+Name the output file `app.py` or `server.py` — NOT based on the Java class name.
+All Servlet classes should be merged into this single file.
+"""
+
 
 def get_rules() -> str:
-    return FORBIDDEN_JAVA_IN_PYTHON + "\n\n---\n\n" + JAVA_TO_PYTHON_RULES + "\n\n" + EXECUTOR_SERVICE_RULES + "\n\n" + STATIC_METHOD_RULES
+    return FORBIDDEN_JAVA_IN_PYTHON + "\n\n---\n\n" + JAVA_TO_PYTHON_RULES + "\n\n" + EXECUTOR_SERVICE_RULES + "\n\n" + STATIC_METHOD_RULES + "\n\n" + FRAMEWORK_ABANDONMENT_RULES

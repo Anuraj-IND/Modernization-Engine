@@ -13,13 +13,13 @@ PARALLEL = True
 MAX_WORKERS = 2
 
 # ── Model Settings ─────────────────────────────────────────────────────────
-DEFAULT_MODEL = "gemma-4-31b-it"
+DEFAULT_MODEL = "gemma-4-26b-a4b-it"
 
 # Model pool for fallback rotation on 500/503/quota errors.
 # On error, the engine switches to the next model in this list.
 ALL_MODELS = [
-    "gemma-4-31b-it",
     "gemma-4-26b-a4b-it",
+    "gemma-4-31b-it",
 ]
 
 # Direct fallback chain: if key model fails, try this value next.
@@ -49,3 +49,11 @@ SEMANTIC_RESERVE_MAX = 3000
 # Max chars per chunk when a file exceeds the context budget.
 # Files larger than this are split at method boundaries.
 FILE_RESERVE = 12000        # ~3000 Java LOC per file
+
+# ── Framework Detection ──────────────────────────────────────────────────
+# If True, detect web frameworks (Servlet, Spring) and bypass 1:1 skeleton.
+WEB_FRAMEWORK_DETECTION = True
+
+# Python web framework to target when abandoning Java web frameworks.
+# Options: "fastapi" (default), "flask", "starlette"
+PYTHON_WEB_TARGET = "fastapi"

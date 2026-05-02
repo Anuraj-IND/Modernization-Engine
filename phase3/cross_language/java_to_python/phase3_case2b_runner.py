@@ -25,6 +25,7 @@ from engine.config import (
     FALLBACK_MODELS as FALLBACK_MODELS,
     MAX_RETRIES, BACKOFF_CAP_SECONDS, BATCH_DELAY_SECONDS,
     FILE_RESERVE as FILE_RESERVE,
+    WEB_FRAMEWORK_DETECTION, PYTHON_WEB_TARGET,
 )
 
 from phase3.same_language.dag.dag_builder import load_dag, get_processing_order, get_direct_dependencies
@@ -43,6 +44,24 @@ from phase3.cross_language.java_to_python.llm.ui_screening import (
 
 # Thread-safe KB lock
 _kb_lock = threading.Lock()
+
+# Web framework detection patterns
+WEB_FRAMEWORK_PATTERNS = re.compile(
+    r'(?:javax\.servlet|jakarta\.servlet|HttpServlet|GenericServlet|'
+    r'ServletRequest|ServletResponse|FilterChain|FilterConfig|'
+    r'@WebServlet|@WebFilter|ServletContext|ServletConfig|'
+    r'doGet\(|doPost\(|doPut\(|doDelete\(|doFilter\(|'
+    r'HttpServletRequest|HttpServletResponse)',
+    re.MULTILINE
+)
+
+
+def _is_web_framework_file(java_source: str) -> bool:
+    """Detect if a Java file uses Servlet/web framework APIs."""
+    if not WEB_FRAMEWORK_DETECTION:
+        return False
+    return bool(WEB_FRAMEWORK_PATTERNS.search(java_source))
+
 
 def mirror_output_path(source_path: Path, source_root: Path, output_root: Path) -> Path:
     return output_root / source_path.relative_to(source_root).with_suffix(".py")
@@ -251,6 +270,9 @@ def run_case2b(
                 translated_paths.append(source_path)
                 continue
 
+            # ── Framework detection: bypass skeleton for web files ─────────
+            is_web_file = _is_web_framework_file(current_source)
+
             # ── Try skeleton mode first ───────────────────────────────────
             skeleton = _build_skeleton_for_node(ir_loader, node_id, dep_ids)
 
@@ -262,7 +284,13 @@ def run_case2b(
             else:
                 file_transformer = transformer
 
-            if skeleton:
+            if is_web_file:
+                # Web framework file — skip skeleton, use full-file translation with FastAPI rules
+                print(f"    [WEB]   Framework detected — bypassing skeleton, using FastAPI abandonment rules.")
+                translated, error = _call_with_retry_full_file(
+                    file_transformer, current_source, source_path, node_id, file_tree,
+                )
+            elif skeleton:
                 stub_count = skeleton.count("\n        ...")
                 print(f"    [SKEL]  {stub_count} method stub(s) — LLM fills bodies only.")
                 translated, error = _call_with_retry(
@@ -544,14 +572,23 @@ def _process_single_file(
         translated_paths.append(source_path)
         return node_id, None
 
-    # Build skeleton
-    skeleton = _build_skeleton_for_node(ir_loader, node_id, [])  # deps handled by caller
+    # Framework detection: bypass skeleton for web files
+    is_web_file = _is_web_framework_file(current_source)
+
+    # Add this line to build skeleton before using it
+    skeleton = _build_skeleton_for_node(ir_loader, node_id, dep_ids)
 
     # Pick model based on file complexity
     file_transformer = _get_transformer_for_file(transformer, current_source, node_id)
     initial_model = file_transformer.model
 
-    if skeleton:
+    if is_web_file:
+        # Web framework file — skip skeleton, use full-file translation with FastAPI rules
+        print(f"    [WEB]   Framework detected — bypassing skeleton, using FastAPI abandonment rules.", flush=True)
+        translated, error = _call_with_retry_full_file(
+            file_transformer, current_source, source_path, node_id, file_tree,
+        )
+    elif skeleton:
         stub_count = skeleton.count("\n        ...")
         print(f"    [SKEL]  {stub_count} method stub(s) — LLM fills bodies only.", flush=True)
 
